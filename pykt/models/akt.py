@@ -6,6 +6,19 @@ import math
 import torch.nn.functional as F
 from enum import IntEnum
 import numpy as np
+from functools import lru_cache
+
+@lru_cache(maxsize=16)
+def _static_attention(length, device, dtype, window, inclusive):
+    positions = torch.arange(length, device=device)
+    delta = positions[:, None] - positions[None, :]
+    allowed = delta >= (0 if inclusive else 1)
+    if window is not None:
+        if window < 1:
+            raise ValueError("seq_len must be positive")
+        allowed = allowed & (delta < window + (0 if inclusive else 1))
+    return allowed[None, None], delta.abs().to(dtype)[None, None]
+
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -240,16 +253,7 @@ class TransformerLayer(nn.Module):
         """
 
         seqlen, batch_size = query.size(1), query.size(0)
-        nopeek_mask = np.triu(
-            np.ones((1, 1, seqlen, seqlen)), k=mask).astype('uint8')
-        src_mask = (torch.from_numpy(nopeek_mask) == 0).to(query.device)
-        if seq_len is not None:
-            if seq_len < 1:
-                raise ValueError("seq_len must be positive")
-            positions = torch.arange(seqlen, device=query.device)
-            distance = positions[:, None] - positions[None, :]
-            # mask=0: previous L keys; mask=1: current plus previous L-1.
-            src_mask = src_mask & (distance < seq_len + (1 - mask))[None, None]
+        src_mask, _ = _static_attention(seqlen, query.device, query.dtype, seq_len, bool(mask))
         if mask == 0:  # If 0, zero-padding is needed.
             # Calls block.masked_attn_head.forward() method
             query2 = self.masked_attn_head(
@@ -394,9 +398,6 @@ def attention(q, k, v, d_k, mask, dropout, zero_pad, gamma=None, pdiff=None):
         math.sqrt(d_k)  # BS, 8, seqlen, seqlen
     bs, head, seqlen = scores.size(0), scores.size(1), scores.size(2)
 
-    x1 = torch.arange(seqlen, device=q.device).expand(seqlen, -1)
-    x2 = x1.transpose(0, 1).contiguous()
-
     with torch.no_grad():
         scores_ = scores.masked_fill(mask == 0, -1e32)
         scores_ = F.softmax(scores_, dim=-1)  # BS,8,seqlen,seqlen
@@ -405,8 +406,7 @@ def attention(q, k, v, d_k, mask, dropout, zero_pad, gamma=None, pdiff=None):
         disttotal_scores = torch.sum(
             scores_, dim=-1, keepdim=True)  # bs, 8, sl, 1 全1
         # print(f"distotal_scores: {disttotal_scores}")
-        position_effect = torch.abs(
-            x1-x2)[None, None, :, :].to(device=q.device, dtype=q.dtype)  # 1, 1, seqlen, seqlen 位置差值
+        _, position_effect = _static_attention(seqlen, q.device, q.dtype, None, True)
         # bs, 8, sl, sl positive distance
         dist_scores = torch.clamp(
             (disttotal_scores-distcum_scores)*position_effect, min=0.) # score <0 时，设置为0

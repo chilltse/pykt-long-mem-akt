@@ -27,7 +27,6 @@ def set_seed(seed):
     python_random.seed(seed)
     # cuda env
     import os
-    os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
 
 import datetime

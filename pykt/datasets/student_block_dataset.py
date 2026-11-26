@@ -90,7 +90,7 @@ class StudentBlockDataset(IterableDataset):
 
 
 def init_student_loaders(data_config, fold, block_size=128, cache_blocks=1,
-                         seq_len=128, seed=3407):
+                         seq_len=128, seed=3407, batch_size=None):
     """Load prepared artifacts only. Never fit encodings or read source records."""
     if data_config.get("dataset_format") != "student_fields_v1":
         raise ValueError("Run data_preprocess.py --dataset_name ... --model_name akt_fmkc first")
@@ -124,5 +124,18 @@ def init_student_loaders(data_config, fold, block_size=128, cache_blocks=1,
                        encoding=encoding, splits=splits, block_size=block_size,
                        cache_blocks=cache_blocks, seq_len=seq_len)
     return tuple(DataLoader(StudentBlockDataset(students, splits[key], block_size,
-                     cache_blocks, shuffle=key == "train", seed=seed), batch_size=None,
-                     num_workers=0) for key in ("train", "valid", "test"))
+                     cache_blocks, shuffle=key == "train", seed=seed), batch_size=batch_size if key == "train" else None,
+                     collate_fn=collate_student_blocks if key == "train" and batch_size is not None else None, num_workers=0) for key in ("train", "valid", "test"))
+
+
+def collate_student_blocks(blocks):
+    """Right padding; independent raw replay even for blocks from one student."""
+    from torch.nn.utils.rnn import pad_sequence
+    result = {key: pad_sequence([b[key] for b in blocks], batch_first=True,
+                               padding_value=-1 if key == "response" else 0)
+              for key in ("attrs", "response", "pid", "loss_mask")}
+    result["valid_mask"] = result["response"] != -1
+    result["uid"] = [b["uid"] for b in blocks]
+    result["lengths"] = torch.tensor([len(b["response"]) for b in blocks])
+    result["offset"] = torch.tensor([int((~b["loss_mask"]).sum()) for b in blocks])
+    return result

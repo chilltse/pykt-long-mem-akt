@@ -9,17 +9,20 @@ from sklearn.metrics import roc_auc_score
 
 def forward_field_batch(model, data):
     device = next(model.parameters()).device
-    batch = {key: data[key].unsqueeze(0).to(device)
+    batch = {key: (data[key].unsqueeze(0) if data["response"].ndim == 1 else data[key]).to(device)
              for key in ("attrs", "response", "pid", "loss_mask")}
     selected = batch["loss_mask"] & (batch["response"] != -1)
     inputs = batch["pid"] if model.model_name == "akt" else batch["attrs"]
-    pred, reg = model(inputs, batch["response"], batch["pid"], loss_mask=selected)
+    pred, reg = model(inputs, batch["response"].clamp_min(0), batch["pid"], loss_mask=selected)
     return pred[selected], batch["response"][selected].float(), reg
 
 
 def field_batch_loss(model, data):
     pred, labels, reg = forward_field_batch(model, data)
-    return F.binary_cross_entropy(pred, labels) + reg
+    counts = data["loss_mask"].reshape(-1, data["loss_mask"].shape[-1]).sum(-1).tolist()
+    losses = F.binary_cross_entropy(pred, labels, reduction="none")
+    nonempty = [chunk.mean() for chunk in losses.split(counts) if chunk.numel()]
+    return torch.stack(nonempty).mean() + reg / len(nonempty)
 
 
 def evaluate_field_model(model, loader, save_path=""):

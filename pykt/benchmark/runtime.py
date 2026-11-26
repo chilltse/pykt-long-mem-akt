@@ -16,7 +16,7 @@ from .prepare import fingerprint
 
 DEFAULTS = dict(d_model=256,d_ff=512,n_blocks=4,num_attn_heads=8,field_dim=32,
                 drift='response',dropout=.2,l2=1e-5,seq_len=128,block_size=128,cache_blocks=1,
-                num_epochs=30,learning_rate=1e-4)
+                num_epochs=30,learning_rate=1e-4,batch_size=1)
 
 
 def read(path):
@@ -41,6 +41,9 @@ def environment():
     import torch, numpy, sklearn
     return dict(python=platform.python_version(),torch=torch.__version__,numpy=numpy.__version__,
                 sklearn=sklearn.__version__,cuda=torch.version.cuda,hostname=socket.gethostname(),
+                threads=torch.get_num_threads(),cuda_available=torch.cuda.is_available(),
+                mps_available=hasattr(torch.backends,"mps") and torch.backends.mps.is_available(),
+                cuda_launch_blocking=os.getenv("CUDA_LAUNCH_BLOCKING"),precision="fp32",
                 gpu=torch.cuda.get_device_name() if torch.cuda.is_available() else None,
                 deterministic_algorithms=torch.are_deterministic_algorithms_enabled())
 
@@ -111,8 +114,8 @@ def train(root,task_id,require_cuda=False):
     save(d/'task_status.json',status)
     try:
         set_seed(task['seed'])
-        loaders=init_student_loaders(config,task['fold'],**{k:params[k] for k in ('block_size','cache_blocks','seq_len')},seed=task['seed'])
-        model_config={k:v for k,v in params.items() if k not in ('block_size','cache_blocks','num_epochs','learning_rate')}
+        loaders=init_student_loaders(config,task['fold'],**{k:params[k] for k in ('block_size','cache_blocks','seq_len')},seed=task['seed'],batch_size=params.get('batch_size',1))
+        model_config={k:v for k,v in params.items() if k not in ('block_size','cache_blocks','num_epochs','learning_rate','batch_size')}
         model=init_model(task['model_name'],model_config,config,'qid','yousician')
         save(d/'config.json',dict(model_config=model_config,data_config=config,params=dict(task,emb_type='qid'),train_config=params))
         audit={n:dict(shape=list(p.shape),all_zero=bool((p==0).all()),first_row=p[0].detach().cpu().tolist() if p.ndim else p.item())

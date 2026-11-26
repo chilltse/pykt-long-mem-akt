@@ -4,6 +4,7 @@ source "$(dirname "$0")/common.sh"
 args=(); sizes=(60 120 240); models=(akt akt_fmkc); folds=(0); seeds=(3407); full=0; dry=0
 while (($#)); do
   case "$1" in
+    --batch-size) args+=(--batch_size "$2"); shift 2;;
     --dry-run) dry=1; shift;;
     --include-full) full=1; args+=(--include_full); shift;;
     --train-student-sizes|--models|--fold|--folds|--seed|--seeds)

@@ -3,7 +3,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 python -c 'import torch,numpy,sklearn,pytest; print("PyTorch",torch.__version__)'
-export OMP_NUM_THREADS=1
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export MPLCONFIGDIR=${TMPDIR:-/tmp}/yousician-mpl
 for file in scripts/yousician_benchmark/*.sh scripts/yousician_benchmark/*.sbatch; do bash -n "$file"; done
 python -m pytest -q tests/test_benchmark_prepare.py tests/test_benchmark_metrics.py tests/test_vector_kc.py tests/test_yousician_akt.py tests/test_akt_fmkc_incremental.py tests/test_fmkc_serving.py

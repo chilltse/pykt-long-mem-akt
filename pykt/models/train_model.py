@@ -177,7 +177,7 @@ def model_forward(model, data, rel=None):
         ys = [y[:,1:], y2, y3]
         loss = cal_loss(model, ys, r, rshft, sm, preloss) + contrast_loss
         loss /= step_m
-        opt.zero_grad()
+        opt.zero_grad(set_to_none=True)
         for _ in range(step_m - 1):
             loss.backward()
             perturb_data = perturb.detach() + step_size * torch.sign(perturb.grad.detach())
@@ -335,7 +335,7 @@ def train_model(model, train_loader, valid_loader, num_epochs, opt, ckpt_path, t
                 loss,temp = model_forward(model, data)
             else:
                 loss = model_forward(model, data)
-            opt.zero_grad()
+            opt.zero_grad(set_to_none=True)
             loss.backward()#compute gradients
             if getattr(model, "student_block_input", False):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
@@ -349,13 +349,13 @@ def train_model(model, train_loader, valid_loader, num_epochs, opt, ckpt_path, t
                 clip_grad_norm_(model.parameters(), 10)
             opt.step()#update model’s parameters
                 
-            loss_mean.append(loss.detach().cpu().numpy())
+            loss_mean.append(loss.detach())
             if model.model_name == "gkt" and train_step%10==0:
                 text = f"Total train step is {train_step}, the loss is {loss.item():.5}"
                 debug_print(text = text,fuc_name="train_model")
         if model.model_name=='lpkt':
             scheduler.step()#update each epoch
-        loss_mean = np.mean(loss_mean)
+        loss_mean = torch.stack(loss_mean).mean().cpu().item()
         
         if model.model_name=='rkt':
             auc, acc = evaluate(model, valid_loader, model.model_name, rel)
