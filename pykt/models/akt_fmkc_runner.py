@@ -13,7 +13,12 @@ def forward_field_batch(model, data):
              for key in ("attrs", "response", "pid", "loss_mask")}
     selected = batch["loss_mask"] & (batch["response"] != -1)
     inputs = batch["pid"] if model.model_name == "akt" else batch["attrs"]
-    pred, reg = model(inputs, batch["response"].clamp_min(0), batch["pid"], loss_mask=selected)
+    if model.model_name == "akt_fmkc":
+        cpu = {k: data[k].unsqueeze(0) if data["response"].ndim == 1 else data[k]
+               for k in ("attrs", "response", "pid", "loss_mask")}
+        pred, reg = model.forward_cpu_batch(cpu["attrs"], cpu["response"], cpu["pid"], cpu["loss_mask"])
+    else:
+        pred, reg = model(inputs, batch["response"].clamp_min(0), batch["pid"], loss_mask=selected)
     return pred[selected], batch["response"][selected].float(), reg
 
 
