@@ -35,7 +35,7 @@ if ((full)); then
   done
 fi
 count=$((  (${#sizes[@]} + full) * ${#models[@]} * ${#folds[@]} * ${#seeds[@]} ))
-plan=$(python "$HERE/gpu_plan.py" "$count" "${#models[@]}")
+source "$HERE/gpu_config.sh"
 run_id="run_$(date -u +%Y%m%dT%H%M%SZ)_$$"
 export BENCHMARK_RUN_DIR="$BENCHMARK_OUTPUT_ROOT/$run_id"
 export BENCHMARK_CODE_ROOT="$BENCHMARK_OUTPUT_ROOT/${run_id}_code"
@@ -46,51 +46,31 @@ shared=(); [[ -z "${SLURM_ACCOUNT:-}" ]] || shared+=(--account="$SLURM_ACCOUNT")
 [[ -z "${SLURM_QOS:-}" ]] || shared+=(--qos="$SLURM_QOS")
 cpu=(); gpu=(); [[ -z "${CPU_PARTITION:-}" ]] || cpu+=(--partition="$CPU_PARTITION")
 [[ -z "${GPU_PARTITION:-}" ]] || gpu+=(--partition="$GPU_PARTITION")
+[[ -z "$GPU_EXCLUDE_NODES" ]] || gpu+=(--exclude="$GPU_EXCLUDE_NODES")
 prepare=(sbatch --parsable ${shared[@]+"${shared[@]}"} ${cpu[@]+"${cpu[@]}"} --cpus-per-task="$PREPARE_CPUS" --mem="$PREPARE_MEMORY" --time="$PREPARE_TIME" --output="$logs/prepare_%j.out" --error="$logs/prepare_%j.err")
-train=(sbatch --parsable ${shared[@]+"${shared[@]}"} ${gpu[@]+"${gpu[@]}"} --cpus-per-task="$TRAIN_CPUS" --mem="$TRAIN_MEMORY" --time="$TRAIN_TIME" --output="$logs/train_%A_%a.out" --error="$logs/train_%A_%a.err")
+train=(sbatch --parsable --gres=gpu:1 --array="0-$((count-1))%$MAX_CONCURRENT_GPU_JOBS" ${shared[@]+"${shared[@]}"} ${gpu[@]+"${gpu[@]}"} --cpus-per-task="$TRAIN_CPUS" --mem="$TRAIN_MEMORY" --time="$TRAIN_TIME" --output="$logs/train_%A_%a.out" --error="$logs/train_%A_%a.err")
 analyze=(sbatch --parsable ${shared[@]+"${shared[@]}"} ${cpu[@]+"${cpu[@]}"} --cpus-per-task="$ANALYZE_CPUS" --mem="$ANALYZE_MEMORY" --time="$ANALYZE_TIME" --output="$logs/analyze_%j.out" --error="$logs/analyze_%j.err")
 echo "Run: $BENCHMARK_RUN_DIR; tasks=$count; sizes=${sizes[*]}; full=$full; models=${models[*]}; folds=${folds[*]}; seeds=${seeds[*]}"
-echo "Static typed arrays; global cap=$MAX_CONCURRENT_GPU_JOBS; per-array cap=${MAX_CONCURRENT_GPU_JOBS_PER_ARRAY:-8} (also capped by inventory)."
+echo "Dynamic GPU allocation; array concurrency=$MAX_CONCURRENT_GPU_JOBS; excluded nodes=$GPU_EXCLUDE_NODES; runtime whitelist=$GPU_TYPES"
 if ((dry)); then
   printf '%q ' "${prepare[@]}" "$HERE/prepare.sbatch" ${args[@]+"${args[@]}"}; echo
-  prepare_id=PREPARE_JOB
-else
-  command -v sbatch >/dev/null
-  [[ -z "$(git -C "$PROJECT_ROOT" status --porcelain --untracked-files=no)" ]] || { echo 'Commit tracked changes before submission' >&2; exit 1; }
-  mkdir -p "$logs"
-  git -C "$PROJECT_ROOT" worktree add --detach "$BENCHMARK_CODE_ROOT" HEAD
-  prepare_id=$("${prepare[@]}" "$BENCHMARK_CODE_ROOT/scripts/yousician_benchmark/prepare.sbatch" ${args[@]+"${args[@]}"}); prepare_id=${prepare_id%%;*}
-  [[ "$prepare_id" =~ ^[0-9]+$ ]]
-  printf '%s\n' "$plan" > "$logs/gpu_plan.tsv"
-  printf 'prepare=%s\nrun_dir=%s\ncode_root=%s\n' "$prepare_id" "$BENCHMARK_RUN_DIR" "$BENCHMARK_CODE_ROOT" > "$logs/submission.txt"
+  printf '%q ' "${train[@]}" '--dependency=afterok:PREPARE_JOB' "$HERE/train_array.sbatch"; echo
+  printf '%q ' "${analyze[@]}" '--dependency=afterany:TRAIN_JOB' "$HERE/analyze.sbatch"; echo
+  exit 0
 fi
-train_ids=(); wave_ids=(); previous=""; current_wave=0
-while IFS=$'\t' read -r wave type limit ids; do
-  if [[ "$wave" != "$current_wave" ]]; then
-    previous=$(IFS=:; echo "${wave_ids[*]}")
-    wave_ids=(); current_wave=$wave
-  fi
-  dependency="afterok:$prepare_id"
-  [[ -z "$previous" ]] || dependency+=",afterany:$previous"
-  command=("${train[@]}" "--gres=gpu:$type:1" "--array=$ids%$limit" "--dependency=$dependency")
-  if ((dry)); then
-    printf '%q ' "${command[@]}" "$HERE/train_array.sbatch" "$type"; echo
-    train_id="TRAIN_${type}"
-  else
-    train_id=$("${command[@]}" "$BENCHMARK_CODE_ROOT/scripts/yousician_benchmark/train_array.sbatch" "$type"); train_id=${train_id%%;*}
-    [[ "$train_id" =~ ^[0-9]+$ ]]
-    printf 'train_%s=%s\n' "$type" "$train_id" >> "$logs/submission.txt"
-  fi
-  train_ids+=("$train_id"); wave_ids+=("$train_id")
-done <<< "$plan"
-all_train=$(IFS=:; echo "${train_ids[*]}")
-if ((dry)); then
-  printf '%q ' "${analyze[@]}" "--dependency=afterany:$all_train" "$HERE/analyze.sbatch"; echo
-else
-  analyze_id=$("${analyze[@]}" "--dependency=afterany:$all_train" "$BENCHMARK_CODE_ROOT/scripts/yousician_benchmark/analyze.sbatch"); analyze_id=${analyze_id%%;*}
-  [[ "$analyze_id" =~ ^[0-9]+$ ]]
-  all_jobs="$prepare_id,${all_train//:/,},$analyze_id"
-  printf 'train=%s\nanalyze=%s\nall_jobs=%s\n' "${all_train//:/,}" "$analyze_id" "$all_jobs" >> "$logs/submission.txt"
-  echo "Monitor: squeue -j $all_jobs"
-  echo "Accounting: sacct -j $all_jobs --format=JobID,State,ExitCode,Elapsed,AllocTRES"
-fi
+command -v sbatch >/dev/null
+[[ -z "$(git -C "$PROJECT_ROOT" status --porcelain --untracked-files=no)" ]] || { echo 'Commit tracked changes before submission' >&2; exit 1; }
+mkdir -p "$logs"
+git -C "$PROJECT_ROOT" worktree add --detach "$BENCHMARK_CODE_ROOT" HEAD
+prepare_id=$("${prepare[@]}" "$BENCHMARK_CODE_ROOT/scripts/yousician_benchmark/prepare.sbatch" ${args[@]+"${args[@]}"}); prepare_id=${prepare_id%%;*}
+[[ "$prepare_id" =~ ^[0-9]+$ ]]
+printf 'prepare=%s\nrun_dir=%s\ncode_root=%s\ngpu_scheduling=dynamic\ngpu_exclude_nodes=%s\ngpu_types=%s\nmax_concurrent_gpu_jobs=%s\n' "$prepare_id" "$BENCHMARK_RUN_DIR" "$BENCHMARK_CODE_ROOT" "$GPU_EXCLUDE_NODES" "$GPU_TYPES" "$MAX_CONCURRENT_GPU_JOBS" > "$logs/submission.txt"
+train_id=$("${train[@]}" --dependency="afterok:$prepare_id" "$BENCHMARK_CODE_ROOT/scripts/yousician_benchmark/train_array.sbatch"); train_id=${train_id%%;*}
+[[ "$train_id" =~ ^[0-9]+$ ]]
+printf 'train=%s\n' "$train_id" >> "$logs/submission.txt"
+analyze_id=$("${analyze[@]}" --dependency="afterany:$train_id" "$BENCHMARK_CODE_ROOT/scripts/yousician_benchmark/analyze.sbatch"); analyze_id=${analyze_id%%;*}
+[[ "$analyze_id" =~ ^[0-9]+$ ]]
+all_jobs="$prepare_id,$train_id,$analyze_id"
+printf 'analyze=%s\nall_jobs=%s\n' "$analyze_id" "$all_jobs" >> "$logs/submission.txt"
+echo "Monitor: squeue -j $all_jobs"
+echo "Accounting: sacct -j $all_jobs --format=JobID,State,ExitCode,Elapsed,AllocTRES"

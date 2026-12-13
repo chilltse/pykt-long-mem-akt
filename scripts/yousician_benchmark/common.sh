@@ -8,6 +8,8 @@ set -a
 source "$ENV_FILE"
 set +a
 : "${PROJECT_ROOT:?}" "${BENCHMARK_OUTPUT_ROOT:?}" "${YOUSICIAN_RAW_FILE:?}"
+: "${CONDA_ENV:=pykt}"
+[[ "$CONDA_ENV" == pykt ]] || { echo "Expected Conda environment pykt" >&2; exit 1; }
 if [[ -n "${CONDA_SH:-}" ]]; then source "$CONDA_SH"; conda activate "$CONDA_ENV"; fi
 export OMP_NUM_THREADS=${TRAIN_CPUS:-4}
 export MPLCONFIGDIR=${TMPDIR:-/tmp}/yousician-mpl-${USER:-user}

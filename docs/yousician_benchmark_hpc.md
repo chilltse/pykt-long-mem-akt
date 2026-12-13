@@ -58,19 +58,24 @@ cp scripts/yousician_benchmark/cluster.env.example scripts/yousician_benchmark/c
 
 编辑 PROJECT_ROOT、CONDA_SH、CONDA_ENV、YOUSICIAN_RAW_FILE、BENCHMARK_OUTPUT_ROOT、
 account、partition、QoS、资源参数。示例资源值未在你的集群验证。
-GPU whitelist: `GPU_TYPES="a100 a6000 3090 a30"`; inventory is respectively
-8, 4, 6, 1 GPUs. Use the existing `CONDA_ENV="pykt"` (PyTorch 1.13.1,
-CUDA 11.7); no environment switching or dependency upgrades.
-Selection is **static per task**, not dynamically selected by Slurm: each type gets
-an explicit `--gres=gpu:TYPE:1` array. Node names are not used for selection.
-The site's GRES names must match these configured types.
+使用现有 `CONDA_ENV="pykt"`（PyTorch 1.13.1 + CUDA 11.7），不自动切换环境。
+默认配置：
 
-For a legacy single-type config, omit/unset `GPU_TYPES` and use
-`GPU_RESOURCE="--gres=gpu:a100:1"`. A legacy generic `--gres=gpu:1` or
-`--gpus=1` is accepted only with `GPU_TYPE=a100` (or another allowed type),
-and is converted to typed GRES. An untyped request alone cannot guarantee the
-required architecture and is rejected. Conflicting settings and unsupported types
-are rejected before submission. Config files are trusted shell files.
+```ini
+GPU_TYPES="a100 a6000 3090 a30"
+GPU_EXCLUDE_NODES="gpusrv-3,gpusrv-5,gpusrv-8,gpusrv-10,gpusrv-11,mlcv2"
+MAX_CONCURRENT_GPU_JOBS=2
+```
+
+所有训练任务统一请求 `--gres=gpu:1`，GPU 由 Slurm **动态分配**，不预先绑定任务与型号。
+当前按集群信息可使用 gpusrv-6、gpusrv-7、gpusrv-9，共 8 张 A100 和 2 张 RTX 3090。
+`GPU_EXCLUDE_NODES` 仅用于训练和 retry 的 `--exclude`；未配置时使用上述默认值，
+显式设为空字符串则不添加 `--exclude`。排除列表不是固定的允许节点列表；
+新增节点仍可能被 Slurm 分配，因此集群硬件变化时需更新配置。
+`GPU_TYPES` 是运行时白名单，不是 Slurm 型号约束。若分配到白名单外 GPU，任务会在
+模型初始化前报错退出，不自动重新排队或切换环境。配置文件是可信 shell 文件。
+旧的 `GPU_RESOURCE`、`GPU_TYPE`、`MAX_CONCURRENT_GPU_JOBS_PER_ARRAY` 设置会打印
+提示后忽略；请从配置中删除。静态调度模式已移除。
 
 ```bash
 bash scripts/yousician_benchmark/submit_all.sh \
@@ -81,7 +86,7 @@ bash scripts/yousician_benchmark/submit_all.sh \
 
 支持 `--models akt`、`--folds 0 1`、`--seeds 42 3407`。
 提交创建独立 detached worktree，任务启动校验代码 fingerprint；不要修改该目录。
-Prepare CPU → afterok typed GPU arrays → afterany of ALL arrays → one CPU analysis。
+Prepare CPU → afterok 单个 Train Array → afterany 单个 Analyze CPU。
 GPU 任务要求 CUDA 可用，绝不静默回退 CPU；不在 Job 内 git pull 或升级依赖。
 日志和 submission.txt 位于相邻 `<run_id>_logs`，源码位于 `<run_id>_code`。
 
@@ -145,72 +150,66 @@ bootstrap 使用学生 multiplicity 权重，不复制重采样事件；精确 A
 - 570 MB 完整原始文件的本地 prepare 未完成并主动终止；完整数据验证需在 HPC 执行。
 - 没有正式模型实验，没有 CUDA/Slurm 实测，没有 commit/push。
 
-## Ampere scheduling and monitoring
+## 动态 GPU 调度与监控
 
-AKT and AKT-FMKC tasks for each size/fold/seed stay together on the same GPU
-type. Task IDs remain the global manifest IDs; sparse Slurm array indices are
-not renumbered. Assignment follows a deterministic weighted cycle with the
-8:4:6:1 inventory, starting with one pair per enabled type. Small experiments
-use only the types needed. This is an allocation policy, not a speed prediction.
-No architecture, loss, hyperparameter, data split, or encoding changes are made.
-`run_optimized_hpc.sh` delegates to this pipeline and retains its pre-existing
-batch-size setting; use `submit_all.sh` for the ordinary benchmark defaults.
+所有 manifest task ID 放入同一个 `--array=0-(N-1)%MAX_CONCURRENT_GPU_JOBS`，不重编号、
+不按 GPU 类型分组，不做加权轮询或分波。`MAX_CONCURRENT_GPU_JOBS` 直接控制此数组
+同时运行的任务数；它不是跨多次提交的全局上限，也不预先按 GPU 库存截断。
+AKT 与 AKT-FMKC 不保证被分配到同一种 GPU，实际型号记录在任务日志中。
+`run_optimized_hpc.sh` 使用同一调度入口，保留该 wrapper 原有的 batch-size 行为。
+本次调度修改不改变任何模型、训练参数、Loss 或数据处理。
 
-`MAX_CONCURRENT_GPU_JOBS` is a **global cap for this submission**, not a
-per-array cap. `MAX_CONCURRENT_GPU_JOBS_PER_ARRAY` further limits each array,
-as does its GPU inventory. Global slots are divided between active arrays.
-If there are fewer slots than active types, arrays run in waves: every array
-requires successful prepare, and later waves also wait for the preceding wave
-to terminate (success or failure). Quotas/waves can leave capacity idle; no
-cross-submission or user-wide concurrency guarantee is implied. Analyze waits
-for every training array to terminate. If prepare fails, training cannot start;
-Slurm's site policy determines handling of unsatisfiable dependencies.
+Prepare 只运行一次；Train Array 依赖 `afterok:PREPARE_JOB`；Analyze 只运行一次，
+依赖 `afterany:TRAIN_JOB`，等待整个训练数组终止（包括失败任务）。若 Prepare 失败，
+Train 不会启动，无法满足的依赖如何清理由集群策略决定。
 
-Before model initialization, each task verifies exactly one visible CUDA GPU,
-the requested model name, and compute capability: A100/A30 require sm_80;
-RTX A6000/RTX 3090 require sm_86. The name, capability, and torch/CUDA versions
-are printed in the task log. Other Ampere models also fail the whitelist.
+运行时检查要求恰好一个可见 CUDA GPU，且型号及 compute capability 均匹配：
+A100/A30 为 sm_80，RTX A6000/RTX 3090 为 sm_86。其他型号即使属于 Ampere 也拒绝。
+检查先于训练 Python 入口执行；GPU 型号、capability、torch/CUDA 版本写入 Slurm 日志。
 
 ```bash
-# After editing cluster.env; dry run creates no jobs, results, or worktree.
+# 编辑 cluster.env 后预览；不会创建作业、结果或 worktree。
 bash scripts/yousician_benchmark/submit_all.sh --include-full --dry-run
-# Explicit submission, only when ready; existing clean-worktree rule still applies.
+# 准备好后手动提交；仍要求 tracked 文件无未提交修改。
 bash scripts/yousician_benchmark/submit_all.sh --include-full
-# Larger experiment, preview first:
+# 多个训练规模、seed、fold：
 bash scripts/yousician_benchmark/submit_all.sh \
   --train-student-sizes 60 120 240 --seeds 42 3407 --folds 0 1 --dry-run
 
-# Substitute the printed run path. Includes prepare, all arrays, analyze and retries.
 RUN=/absolute/path/to/run_YYYYMMDDTHHMMSSZ_PID
-JOBS=$(awk -F= '/^(prepare|train_[^=]+|analyze|retry_[^=]+)=/ {print $2}' "${RUN}_logs/submission.txt" | paste -sd, -)
+# 包含三阶段和全部 retry；同时兼容历史静态数组的元数据。
+JOBS=$(awk -F= '/^(prepare|train|analyze|retry|retry_[^=]+)=/ {print $2}' "${RUN}_logs/submission.txt" | paste -sd, -)
 squeue -j "$JOBS"
 sacct -j "$JOBS" --format=JobID,State,ExitCode,Elapsed,AllocTRES
 python examples/benchmark_yousician_fmkc.py status --run_dir "$RUN"
 bash scripts/yousician_benchmark/collect_results.sh --run-dir "$RUN" --include-logs
-# Only after the original jobs terminate:
+# 原始作业终止后再恢复：
 bash scripts/yousician_benchmark/retry_failed.sh --run-dir "$RUN"
+# retry 结束后，按原有恢复流程手动重新分析：
+python examples/benchmark_yousician_fmkc.py analyze --run_dir "$RUN"
 ```
 
-`<run>_logs/gpu_plan.tsv` records wave, GPU type, concurrency and global task IDs.
-`submission.txt` records each `train_TYPE` ID, comma-separated `train` IDs,
-prepare/analyze IDs and `all_jobs`. Partial submission IDs are saved as they
-are returned, so a scheduler submission failure remains inspectable. Result
-archives always include submission metadata and the static plan; `--include-logs`
-also collects the sibling Slurm logs. Recovery uses the original assignment
-(or computes one for legacy runs), submits only incomplete tasks, records all
-retry array IDs, and runs retry arrays serially with the configured cap. It
-retains immutable model code and existing checkpoint recovery behavior. As before,
-run analyze manually after retries. Do not retry while original tasks are active.
+`submission.txt` 逐步记录 prepare/train/analyze ID、all_jobs、动态调度方式、节点排除
+列表、GPU 白名单和并发数；部分提交失败时已返回的 job ID 仍可查看。结果归档仍包含
+submission 元数据；`--include-logs` 收集相邻的 Slurm 日志。历史 `gpu_plan.tsv` 如存在
+仍可归档，但新提交不创建它，retry 也不读取静态分配。
 
-Local validation: `python -m pytest -q tests/test_benchmark_gpu_submission.py`.
-The tests use dry runs and fake sbatch/git commands; they do not submit jobs.
-Actual Slurm GRES availability and CUDA hardware checks must be validated on the
-cluster. No GPU performance results are claimed.
+Retry 从原 manifest 中提取尚未完成的全局 task ID，提交一个稀疏 Train Array，
+使用相同 `--gres=gpu:1`、当前节点排除设置、白名单和并发上限，追加 `retry=JOB_ID`。
+保留原始 immutable model checkout、代码身份验证、数据指纹、checkpoint 和恢复行为；
+旧静态实验也可通过当前 launcher 动态重试，无需修改旧结果或快照。
+不要在原任务仍运行时重试。每次新实验仍使用新目录和独立 detached worktree。
 
-Validation for this change: **31 tests passed**, including shell syntax for every
-benchmark shell/Slurm script, single/all/small GPU plans, multiple seeds and
-sizes, exact task coverage, pair placement, global caps and dependency waves,
-invalid and legacy configurations, mocked multi-array submission/metadata,
-archive collection, and new/legacy recovery. Runtime GPU name/capability logic
-was unit tested with representative device descriptions. No real Slurm jobs or
-CUDA GPU checks were run locally.
+本地验证命令：
+
+```bash
+python -m pytest -q tests/test_benchmark_gpu_submission.py
+```
+
+测试使用 dry-run 和模拟 sbatch/git/CUDA discovery，不提交集群作业。
+实际 Slurm 节点可用性与 CUDA 硬件执行需在集群验证，本地不报告 GPU 性能结论。
+
+本次本地验证结果：**39 passed**，覆盖全部 benchmark shell/Slurm 脚本语法、三阶段
+单数组 dry-run、任务范围与并发、默认/自定义/空节点排除、无效配置、旧配置提示、
+模拟提交元数据与归档、旧/新实验 retry，以及 GPU 型号/capability 拒绝和启动顺序。
+未运行真实 Slurm/CUDA 硬件测试，未提交实验。
