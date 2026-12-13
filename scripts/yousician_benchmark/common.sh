@@ -3,6 +3,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ENV_FILE=${BENCHMARK_CLUSTER_ENV:-$HERE/cluster.env}
 if [[ ! -f "$ENV_FILE" ]]; then echo "Configure $ENV_FILE using cluster.env.example" >&2; exit 1; fi
+ENV_FILE="$(cd "$(dirname "$ENV_FILE")" && pwd)/$(basename "$ENV_FILE")"
 set -a
 source "$ENV_FILE"
 set +a

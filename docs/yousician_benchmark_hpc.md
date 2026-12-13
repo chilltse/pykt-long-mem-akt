@@ -51,15 +51,26 @@ git push -u origin feature/yousician-fmkc-benchmark
 
 ```bash
 git fetch origin
-git switch feature/yousician-fmkc-benchmark
+git switch feature/akt_aktfm_experiment
 git pull --ff-only
 cp scripts/yousician_benchmark/cluster.env.example scripts/yousician_benchmark/cluster.env
 ```
 
 编辑 PROJECT_ROOT、CONDA_SH、CONDA_ENV、YOUSICIAN_RAW_FILE、BENCHMARK_OUTPUT_ROOT、
 account、partition、QoS、资源参数。示例资源值未在你的集群验证。
-`GPU_RESOURCE` 是单一 sbatch 参数，例如 `--gres=gpu:1`、`--gres=gpu:a100:1` 或 `--gpus=1`；
-不默认假设 GPU 型号。配置文件是可信 shell 文件，不提交私人路径。
+GPU whitelist: `GPU_TYPES="a100 a6000 3090 a30"`; inventory is respectively
+8, 4, 6, 1 GPUs. Use the existing `CONDA_ENV="pykt"` (PyTorch 1.13.1,
+CUDA 11.7); no environment switching or dependency upgrades.
+Selection is **static per task**, not dynamically selected by Slurm: each type gets
+an explicit `--gres=gpu:TYPE:1` array. Node names are not used for selection.
+The site's GRES names must match these configured types.
+
+For a legacy single-type config, omit/unset `GPU_TYPES` and use
+`GPU_RESOURCE="--gres=gpu:a100:1"`. A legacy generic `--gres=gpu:1` or
+`--gpus=1` is accepted only with `GPU_TYPE=a100` (or another allowed type),
+and is converted to typed GRES. An untyped request alone cannot guarantee the
+required architecture and is rejected. Conflicting settings and unsupported types
+are rejected before submission. Config files are trusted shell files.
 
 ```bash
 bash scripts/yousician_benchmark/submit_all.sh \
@@ -70,7 +81,7 @@ bash scripts/yousician_benchmark/submit_all.sh \
 
 支持 `--models akt`、`--folds 0 1`、`--seeds 42 3407`。
 提交创建独立 detached worktree，任务启动校验代码 fingerprint；不要修改该目录。
-Prepare CPU → afterok GPU array → afterany CPU analysis。
+Prepare CPU → afterok typed GPU arrays → afterany of ALL arrays → one CPU analysis。
 GPU 任务要求 CUDA 可用，绝不静默回退 CPU；不在 Job 内 git pull 或升级依赖。
 日志和 submission.txt 位于相邻 `<run_id>_logs`，源码位于 `<run_id>_code`。
 
@@ -133,3 +144,73 @@ bootstrap 使用学生 multiplicity 权重，不复制重采样事件；精确 A
 - 真实子集产物：`/private/tmp/yousician-subset-prepare-1794649469`，仅 prepare，没有训练。
 - 570 MB 完整原始文件的本地 prepare 未完成并主动终止；完整数据验证需在 HPC 执行。
 - 没有正式模型实验，没有 CUDA/Slurm 实测，没有 commit/push。
+
+## Ampere scheduling and monitoring
+
+AKT and AKT-FMKC tasks for each size/fold/seed stay together on the same GPU
+type. Task IDs remain the global manifest IDs; sparse Slurm array indices are
+not renumbered. Assignment follows a deterministic weighted cycle with the
+8:4:6:1 inventory, starting with one pair per enabled type. Small experiments
+use only the types needed. This is an allocation policy, not a speed prediction.
+No architecture, loss, hyperparameter, data split, or encoding changes are made.
+`run_optimized_hpc.sh` delegates to this pipeline and retains its pre-existing
+batch-size setting; use `submit_all.sh` for the ordinary benchmark defaults.
+
+`MAX_CONCURRENT_GPU_JOBS` is a **global cap for this submission**, not a
+per-array cap. `MAX_CONCURRENT_GPU_JOBS_PER_ARRAY` further limits each array,
+as does its GPU inventory. Global slots are divided between active arrays.
+If there are fewer slots than active types, arrays run in waves: every array
+requires successful prepare, and later waves also wait for the preceding wave
+to terminate (success or failure). Quotas/waves can leave capacity idle; no
+cross-submission or user-wide concurrency guarantee is implied. Analyze waits
+for every training array to terminate. If prepare fails, training cannot start;
+Slurm's site policy determines handling of unsatisfiable dependencies.
+
+Before model initialization, each task verifies exactly one visible CUDA GPU,
+the requested model name, and compute capability: A100/A30 require sm_80;
+RTX A6000/RTX 3090 require sm_86. The name, capability, and torch/CUDA versions
+are printed in the task log. Other Ampere models also fail the whitelist.
+
+```bash
+# After editing cluster.env; dry run creates no jobs, results, or worktree.
+bash scripts/yousician_benchmark/submit_all.sh --include-full --dry-run
+# Explicit submission, only when ready; existing clean-worktree rule still applies.
+bash scripts/yousician_benchmark/submit_all.sh --include-full
+# Larger experiment, preview first:
+bash scripts/yousician_benchmark/submit_all.sh \
+  --train-student-sizes 60 120 240 --seeds 42 3407 --folds 0 1 --dry-run
+
+# Substitute the printed run path. Includes prepare, all arrays, analyze and retries.
+RUN=/absolute/path/to/run_YYYYMMDDTHHMMSSZ_PID
+JOBS=$(awk -F= '/^(prepare|train_[^=]+|analyze|retry_[^=]+)=/ {print $2}' "${RUN}_logs/submission.txt" | paste -sd, -)
+squeue -j "$JOBS"
+sacct -j "$JOBS" --format=JobID,State,ExitCode,Elapsed,AllocTRES
+python examples/benchmark_yousician_fmkc.py status --run_dir "$RUN"
+bash scripts/yousician_benchmark/collect_results.sh --run-dir "$RUN" --include-logs
+# Only after the original jobs terminate:
+bash scripts/yousician_benchmark/retry_failed.sh --run-dir "$RUN"
+```
+
+`<run>_logs/gpu_plan.tsv` records wave, GPU type, concurrency and global task IDs.
+`submission.txt` records each `train_TYPE` ID, comma-separated `train` IDs,
+prepare/analyze IDs and `all_jobs`. Partial submission IDs are saved as they
+are returned, so a scheduler submission failure remains inspectable. Result
+archives always include submission metadata and the static plan; `--include-logs`
+also collects the sibling Slurm logs. Recovery uses the original assignment
+(or computes one for legacy runs), submits only incomplete tasks, records all
+retry array IDs, and runs retry arrays serially with the configured cap. It
+retains immutable model code and existing checkpoint recovery behavior. As before,
+run analyze manually after retries. Do not retry while original tasks are active.
+
+Local validation: `python -m pytest -q tests/test_benchmark_gpu_submission.py`.
+The tests use dry runs and fake sbatch/git commands; they do not submit jobs.
+Actual Slurm GRES availability and CUDA hardware checks must be validated on the
+cluster. No GPU performance results are claimed.
+
+Validation for this change: **31 tests passed**, including shell syntax for every
+benchmark shell/Slurm script, single/all/small GPU plans, multiple seeds and
+sizes, exact task coverage, pair placement, global caps and dependency waves,
+invalid and legacy configurations, mocked multi-array submission/metadata,
+archive collection, and new/legacy recovery. Runtime GPU name/capability logic
+was unit tested with representative device descriptions. No real Slurm jobs or
+CUDA GPU checks were run locally.
