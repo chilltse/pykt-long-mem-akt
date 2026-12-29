@@ -1,4 +1,4 @@
-"""Frozen checkpoint probe for three causal Yousician exercise-part history features.
+"""Frozen checkpoint probe for Yousician exercise-part history and optional exercise difficulty.
 
 Run from examples/ on feature/akt_aktfm_experiment. No model retraining.
 The checkpoint must come from compare_context_rgcn.py.
@@ -117,7 +117,17 @@ def normal_exit(status):
     return np.nan
 
 
-def history_for_student(records, expected, event_fn=context_events):
+def difficulty_level(record):
+    """Static source metadata, not an empirical difficulty estimated from labels."""
+    value = record.get("difficulty_level")
+    if value is None:
+        return np.nan
+    if type(value) not in (int, float) or not math.isfinite(value) or int(value) != value or not 0 <= value <= 10:
+        raise ValueError(f"Unexpected difficulty_level {value!r}; expected integer 0..10 or missing")
+    return float(value)
+
+
+def history_for_student(records, expected, event_fn=context_events, include_difficulty=False):
     """Past attempts only, grouped by (exercise_id, exercise_part_index).
 
     No filter by exit status or is_played_in_full. All retained nonempty play
@@ -127,7 +137,7 @@ def history_for_student(records, expected, event_fn=context_events):
     records = sorted(records, key=record_order)
     counts, last = defaultdict(int), {}
     offset = 0
-    features = np.empty((len(expected), 3), dtype=np.float64)
+    features = np.empty((len(expected), 4 if include_difficulty else 3), dtype=np.float64)
     for _, tied in groupby(records, key=lambda r: (r["days_since_signup"], r.get("session_index", 0))):
         updates = []
         for rec in tied:
@@ -146,7 +156,9 @@ def history_for_student(records, expected, event_fn=context_events):
                 raise ValueError(f"Raw/prepared context alignment mismatch at event {offset}; "
                                  "check raw source, preprocessing version and record order")
             features[offset:stop, 0] = counts[key]
-            features[offset:stop, 1:] = last.get(key, (np.nan, np.nan))
+            features[offset:stop, 1:3] = last.get(key, (np.nan, np.nan))
+            if include_difficulty:
+                features[offset:stop, 3] = difficulty_level(rec)
             updates.append((key, sum(e[2] for e in events) / len(events),
                             normal_exit(rec.get("exit_status"))))
             offset = stop
@@ -158,7 +170,7 @@ def history_for_student(records, expected, event_fn=context_events):
     return features
 
 
-def load_histories(raw_path, expected):
+def load_histories(raw_path, expected, include_difficulty=False):
     buckets = {uid: [] for uid in expected}
     for rec in stream_records(raw_path):
         uid = str(rec.get("user_id"))
@@ -166,20 +178,26 @@ def load_histories(raw_path, expected):
             buckets[uid].append(rec)
     features = {}
     for uid, rows in buckets.items():
-        features[uid] = history_for_student(rows, expected[uid])
+        features[uid] = history_for_student(rows, expected[uid], include_difficulty=include_difficulty)
         print(f"Aligned {uid}: {len(expected[uid])} events, raw play records={len(rows)}", flush=True)
     return features
 
 
 def design(p, features, variant):
     p = np.clip(np.asarray(p, dtype=np.float64), 1e-7, 1-1e-7)
-    count, acc, ended = features.T
+    count, acc, ended = features[:, :3].T
     columns = [np.log(p)-np.log1p(-p)]
-    if variant in ("count_last_acc", "all_three"):
+    if variant in ("count_last_acc", "all_three", "count_last_acc_difficulty", "all_three_difficulty"):
         columns.extend([np.log1p(count), np.nan_to_num(acc, nan=0.5), np.isnan(acc).astype(float)])
-    if variant == "all_three":
+    if variant in ("all_three", "all_three_difficulty"):
         # Unknown exit status or no prior attempt != observed abnormal exit.
         columns.extend([np.nan_to_num(ended, nan=0.5), np.isnan(ended).astype(float)])
+    if variant in ("difficulty_only", "count_last_acc_difficulty", "all_three_difficulty"):
+        if features.shape[1] != 4:
+            raise ValueError("Difficulty variants require difficulty feature")
+        d = features[:, 3]
+        # Preserve ordered numerical difficulty; missing != level 0.
+        columns.extend([np.nan_to_num(d, nan=5.0), np.isnan(d).astype(float)])
     return np.column_stack(columns)
 
 
@@ -199,7 +217,19 @@ def probe(valid, test):
     if len(np.unique(vy)) != 2:
         raise ValueError("Calibration students must contain both response classes")
     rows, fitted = [], {}
-    for name in ("raw", "calibrated", "count_last_acc", "all_three"):
+    if vf.shape[1] != tf.shape[1] or vf.shape[1] not in (3, 4):
+        raise ValueError("Validation/test feature dimensions disagree")
+    names = ["raw", "calibrated", "count_last_acc", "all_three"]
+    if vf.shape[1] == 4:
+        names += ["difficulty_only", "count_last_acc_difficulty", "all_three_difficulty"]
+    groups = [("overall",np.ones(len(ty),bool)),("first_part",tf[:,0]==0),
+              ("repeat_part",tf[:,0]>0),("previous_normal_exit",tf[:,2]==1),
+              ("previous_interrupted",tf[:,2]==0),
+              ("previous_exit_unknown", (tf[:,0]>0)&np.isnan(tf[:,2]))]
+    if vf.shape[1] == 4:
+        groups += [("difficulty_" + str(d), tf[:,3] == d) for d in range(11)]
+        groups += [("difficulty_unknown", np.isnan(tf[:,3]))]
+    for name in names:
         if name == "raw":
             p = tp
         else:
@@ -208,16 +238,12 @@ def probe(valid, test):
             p = model.predict_proba(design(tp,tf,name))[:,1]
             fitted[name] = dict(coef=model[-1].coef_.tolist(), intercept=model[-1].intercept_.tolist(),
                                 scaler_mean=model[0].mean_.tolist(), scaler_scale=model[0].scale_.tolist())
-        for group, mask in (("overall",np.ones(len(ty),bool)),("first_part",tf[:,0]==0),
-                            ("repeat_part",tf[:,0]>0),
-                            ("previous_normal_exit",tf[:,2]==1),
-                            ("previous_interrupted",tf[:,2]==0),
-                            ("previous_exit_unknown", (tf[:,0]>0)&np.isnan(tf[:,2]))):
+        for group, mask in groups:
             rows.append(dict(model=name,group=group,**metrics(ty[mask],p[mask])))
     return rows, fitted
 
 
-def checkpoint_predictions(run, variant, raw_path, prepared_dir, require_cuda):
+def checkpoint_predictions(run, variant, raw_path, prepared_dir, require_cuda, include_difficulty=False):
     import torch
     from torch.utils.data import DataLoader
     from compare_context_rgcn import graph_from_encoding, make_model
@@ -253,7 +279,7 @@ def checkpoint_predictions(run, variant, raw_path, prepared_dir, require_cuda):
         raise ValueError("Checkpoint parameters differ from reconstructed architecture")
     model.load_state_dict(torch.load(dest/"qid_model.ckpt",map_location=device,weights_only=True))
     model.eval()
-    history = load_histories(raw_path,expected)
+    history = load_histories(raw_path,expected,include_difficulty=include_difficulty)
     encoded = {}
     for uid, events in expected.items():
         encoded[uid] = dict(
@@ -325,7 +351,29 @@ def self_test():
     rows,_=probe((y,p,f),(y,p,f))
     assert len(rows)==24 and all(row["n"]>=0 for row in rows)
     assert design(p,f,"all_three").shape==(len(y),6)
-    print("PASS part/arrangement isolation, mixed full flag, interrupted attempts, timestamp ties, exit missingness, causality, alignment, calibration")
+    # Exercise metadata is current-attempt input, not derived from future outcomes.
+    for row in a:
+        row["difficulty_level"] = {"a": 0, "b": 10}[row["exercise_id"]]
+    a[-1].pop("difficulty_level")
+    fd = history_for_student(a,events,event_fn,include_difficulty=True)
+    np.testing.assert_equal(fd[:,:3], f)
+    np.testing.assert_equal(fd[:,3], [0,0,10,0,0,0,0,np.nan])
+    np.testing.assert_equal(design(p,fd,"difficulty_only")[:,1:],
+                            [[0,0],[0,0],[10,0],[0,0],[0,0],[0,0],[0,0],[5,1]])
+    np.testing.assert_equal(design(p,fd,"all_three"),design(p,f,"all_three"))
+    assert design(p,fd,"all_three_difficulty").shape == (len(y),8)
+    rows, fits = probe((y,p,fd),(y,p,fd))
+    assert len(rows)==126 and "difficulty_only" in fits and "all_three_difficulty" in fits
+    overall = {row["model"]: row for row in rows if row["group"]=="overall"}
+    original = {row["model"]: row for row in probe((y,p,f),(y,p,f))[0] if row["group"]=="overall"}
+    assert all(overall[k]==v for k,v in original.items())
+    try:
+        difficulty_level({"difficulty_level": -1})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Invalid difficulty should fail")
+    print("PASS part/arrangement isolation, mixed full flag, interrupted attempts, timestamp ties, exit missingness, causality, alignment, calibration, exercise difficulty and unchanged baselines")
 
 
 def main():
@@ -336,6 +384,8 @@ def main():
     p.add_argument("--prepared_dir",type=Path,help="Override checkpoint protocol source directory")
     p.add_argument("--output_dir",type=Path,default=Path("results/part_history_pilot"))
     p.add_argument("--require_cuda",action="store_true")
+    p.add_argument("--include_difficulty",action="store_true",
+                   help="Add original exercise difficulty_level (0..10) as an ordinal feature; compare with and without history.")
     p.add_argument("--self_test",action="store_true")
     a=p.parse_args()
     if a.self_test:
@@ -346,7 +396,7 @@ def main():
     out.mkdir(parents=True,exist_ok=True)
     if (out/"comparison.csv").exists():
         p.error("Output already exists; choose a new --output_dir")
-    (valid,test),protocol=checkpoint_predictions(a.checkpoint_run,a.model,a.raw_file,a.prepared_dir,a.require_cuda)
+    (valid,test),protocol=checkpoint_predictions(a.checkpoint_run,a.model,a.raw_file,a.prepared_dir,a.require_cuda,a.include_difficulty)
     rows, fitted=probe(valid,test)
     with (out/"comparison.csv").open("w",newline="") as f:
         w=csv.DictWriter(f,fieldnames=list(rows[0]))
@@ -358,7 +408,11 @@ def main():
         students=protocol["students"],checkpoint_protocol=protocol,
         calibration_split="valid",evaluation_split="test",
         history_key=["user_id","exercise_id","exercise_part_index"],
-        features=["part_attempt_count","part_last_accuracy","part_last_normal_exit"],
+        features=["part_attempt_count","part_last_accuracy","part_last_normal_exit"] +
+                 (["difficulty_level"] if a.include_difficulty else []),
+        difficulty_policy=({"source":"raw record difficulty_level", "encoding":"ordinal 0..10",
+                            "missing":"fill 5 + missing indicator", "fit":"validation students only"}
+                           if a.include_difficulty else None),
         feature_policy="prior nonempty play-mode part records, irrespective of is_played_in_full or exit status; binary retained-note accuracy; no updates within timestamp ties",
         exit_policy={"succeeded":1,"failed":1,"quit":0,"restarted":0,"unknown":None,"missing":None},
         exit_note="Normal terminal status proxy; failed need not imply full score coverage.",
