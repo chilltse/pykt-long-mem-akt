@@ -17,6 +17,8 @@ from .pretrain_utils import get_pretrain_data
 
 
 def init_test_datasets(data_config, model_name, batch_size, diff_level=None, args=None, re_mapping=False):
+    if data_config.get("dataset_format") == "student_fields_multi_error_v1":
+        raise ValueError("yousician_multi_error requires an explicit two-head masked evaluator")
     if model_name in {"yousician_akt", "akt_fmkc"} or (model_name == "akt" and
             data_config.get("dataset_format") == "student_fields_v1"):
         from .student_block_dataset import init_student_loaders
@@ -141,6 +143,8 @@ def update_gap(max_rgap, max_sgap, max_pcount, cur):
     return max_rgap, max_sgap, max_pcount
 
 def init_dataset4train(dataset_name, model_name, data_config, i, batch_size, diff_level=None, args=None, not_select_dataset=None, re_mapping=False):
+    if data_config[dataset_name].get("dataset_format") == "student_fields_multi_error_v1":
+        raise ValueError("yousician_multi_error requires an explicit two-head masked trainer")
     if model_name in {"yousician_akt", "akt_fmkc"} or (model_name == "akt" and
             data_config[dataset_name].get("dataset_format") == "student_fields_v1"):
         from .student_block_dataset import init_student_loaders

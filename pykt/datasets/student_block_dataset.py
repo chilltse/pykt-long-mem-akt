@@ -92,6 +92,10 @@ class StudentBlockDataset(IterableDataset):
 def init_student_loaders(data_config, fold, block_size=128, cache_blocks=1,
                          seq_len=128, seed=3407, batch_size=None):
     """Load prepared artifacts only. Never fit encodings or read source records."""
+    if data_config.get("dataset_format") == "student_fields_multi_error_v1":
+        raise ValueError("Multi-error labels require a two-head model/loader with per-target "
+                         "ignore_index=-100 and masked response history; the legacy binary "
+                         "trainer must not consume this dataset.")
     if data_config.get("dataset_format") != "student_fields_v1":
         raise ValueError("Run data_preprocess.py --dataset_name ... --model_name akt_fmkc first")
     if fold not in data_config["folds"]:

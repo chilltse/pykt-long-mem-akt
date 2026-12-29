@@ -9,6 +9,9 @@ from pykt.preprocess import data_proprocess, process_raw_data
 dname2paths = {
     "pianokt": "../data/pianokt/pianokt.json",
     "yousician": "../data/yousician/yousician_ukulele.json",
+    "yousician_multi_error": "../data/yousician/yousician_ukulele.json",
+    "yousician_future": "../data/yousician/yousician_ukulele.json",
+    "yousician_context": "../data/yousician/yousician_ukulele.json",
     "yousician_fmkc": "../data/yousician_fmkc/yousician_ukulele.json",
     "assist2009": "../data/assist2009/skill_builder_data_corrected_collapsed.csv",
     "assist2012": "../data/assist2012/2012-2013-data-with-predictions-4-final.csv",
@@ -41,6 +44,14 @@ if __name__ == "__main__":
     parser.add_argument("--config_file", default=configf)
     parser.add_argument("--seed", type=int, default=1024)
     args = parser.parse_args()
+    if args.dataset_name in {"yousician_multi_error", "yousician_future", "yousician_context"}:
+        if args.input_format not in (None, "yousician"):
+            parser.error("These dataset variants require Yousician JSON")
+        from pykt.preprocess.yousician_variants_preprocess import prepare_dataset
+        prepare_dataset(args.file_path or dname2paths[args.dataset_name],
+                        args.output_dir or "../data/" + args.dataset_name,
+                        args.config_file, args.dataset_name, args.kfold, args.seed)
+        sys.exit(0)
     if args.model_name in {"yousician_akt", "akt_fmkc"} or (args.model_name in {None, "akt"} and
             args.dataset_name in {"yousician", "yousician_fmkc", "pianokt"}):
         input_format = args.input_format or ("yousician" if args.dataset_name in

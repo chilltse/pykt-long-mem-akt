@@ -139,7 +139,7 @@ def _events_to_event_rows(events_data_str, include_event_index=False):
     如果某一帧无法转 fret，会跳过该帧；
     下一帧的 prev 会使用上一条保留下来的有效帧。
     """
-    data = json.loads(events_data_str)
+    data = json.loads(events_data_str) if isinstance(events_data_str, str) else events_data_str
     inner = data.get("data", data)
 
     duration = inner["duration"]
