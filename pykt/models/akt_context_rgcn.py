@@ -14,7 +14,7 @@ from .akt_encoder_baselines import TypedRGCN
 
 class AKTContextTransitionRGCN(AKTFMKC):
     def __init__(self, *, field_sizes, n_pid, graph, directions, rgcn_hidden=32,
-                 boundary_ids, **kwargs):
+                 boundary_ids, use_question_id=True, **kwargs):
         if directions not in (("pre",), ("pre", "next")):
             raise ValueError("Invalid transition directions")
         base_sizes = list(field_sizes[3:6])
@@ -31,7 +31,7 @@ class AKTContextTransitionRGCN(AKTFMKC):
         del self.base_head
         self.directions = directions
         self.base_encoder = TypedRGCN(base_sizes, self.response_embedding.embedding_dim,
-                                      rgcn_hidden, graph, use_question_id=True)
+                                      rgcn_hidden, graph, use_question_id=use_question_id)
         d = self.response_embedding.embedding_dim
         self.transition = nn.ModuleDict({key: nn.Linear(d, d, bias=False) for key in directions})
         if self.drift == "none":
