@@ -1,7 +1,7 @@
 """Frozen checkpoint probe for Yousician exercise-part history and optional exercise difficulty.
 
 Run from examples/ on feature/akt_aktfm_experiment. No model retraining.
-The checkpoint must come from compare_context_rgcn.py.
+Supports both compare_context_rgcn.py and compare_context_rgcn_noid.py checkpoints.
 """
 import argparse
 import csv
@@ -22,7 +22,10 @@ from sklearn.preprocessing import StandardScaler
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 BOUNDARY = ["inf"] * 3
-VARIANTS = ("rgcn_6", "rgcn_9", "rgcn_3_pre", "rgcn_3_pre_next")
+BASE_VARIANTS = ("rgcn_6", "rgcn_9", "rgcn_3_pre", "rgcn_3_pre_next",
+                 "rgcn_3_cur", "rgcn_3_next")
+VARIANTS = tuple(base + suffix for base in BASE_VARIANTS
+                 for suffix in ("", "_noid", "_noid_nodrift"))
 
 
 def stream_records(path, chunk_size=1024 * 1024):
@@ -243,12 +246,51 @@ def probe(valid, test):
     return rows, fitted
 
 
-def checkpoint_predictions(run, variant, raw_path, prepared_dir, require_cuda, include_difficulty=False):
+def restore_context_checkpoint(run, variant, args, device):
+    """Select the exact original model factory using saved checkpoint metadata.
+
+    A legacy ID checkpoint has plain model params; the ID/NoID runner adds
+    context_variant, use_question_id and rgcn_hidden. Never infer drift from
+    a suffix alone: the saved actual drift must equal the reconstructed one.
+    """
+    import torch
+    from compare_context_rgcn import graph_from_encoding, make_model as legacy_model
+    from pykt.benchmark.context_rgcn_data import VIEWS
+
+    dest = run / variant
+    enc = json.loads((dest / "encoding.json").read_text())
+    saved = json.loads((dest / "model_params.json").read_text())
+    if "use_question_id" in saved:
+        from compare_context_rgcn_noid import make_model, base_variant, uses_id
+        base = base_variant(variant)
+        if saved["context_variant"] != base or saved["use_question_id"] != uses_id(variant):
+            raise ValueError("Saved ID/context metadata does not match the requested model")
+        graph = graph_from_encoding(enc)
+        model, params = make_model(variant, enc, graph, args, device)
+        params = dict(params, rgcn_hidden=args.rgcn_hidden,
+                      use_question_id=uses_id(variant), context_variant=base)
+    else:
+        if variant.endswith(("_noid", "_nodrift")):
+            raise ValueError("NoID requires ID/NoID runner metadata")
+        base = variant
+        graph = graph_from_encoding(enc)
+        model, params = legacy_model(variant, enc, graph, args, device)
+    if params != saved:
+        raise ValueError("Checkpoint parameters differ from reconstructed architecture")
+    fields, graph_cols = VIEWS[base]
+    if enc["graph_indices"] != list(graph_cols) or len(enc["fields"]) != len(fields):
+        raise ValueError("Saved encoding does not match selected variant")
+    model.load_state_dict(torch.load(dest / "qid_model.ckpt", map_location=device,
+                                     weights_only=True), strict=True)
+    model.eval()
+    return model, enc, fields, graph_cols
+
+
+def checkpoint_predictions(run, variant, raw_path, prepared_dir, require_cuda, include_difficulty=False, raw_only=False):
     import torch
     from torch.utils.data import DataLoader
-    from compare_context_rgcn import graph_from_encoding, make_model
     from compare_encoder_baselines import forward_field_batch
-    from pykt.benchmark.context_rgcn_data import read_selected_students, encode_field, identity, VIEWS
+    from pykt.benchmark.context_rgcn_data import read_selected_students, encode_field, identity
     from pykt.datasets.student_block_dataset import StudentBlockDataset
 
     if require_cuda and not torch.cuda.is_available():
@@ -268,18 +310,11 @@ def checkpoint_predictions(run, variant, raw_path, prepared_dir, require_cuda, i
     for name in ("valid","test"):
         if sum(len(expected[u]) for u in splits[name]) != protocol["events"][name]:
             raise ValueError("Prepared event count differs from checkpoint protocol")
-    dest = run/variant
-    enc = json.loads((dest/"encoding.json").read_text())
-    fields, graph_cols = VIEWS[variant]
-    if enc["graph_indices"] != list(graph_cols) or len(enc["fields"]) != len(fields):
-        raise ValueError("Saved encoding does not match selected variant")
-    graph = graph_from_encoding(enc)
-    model, params = make_model(variant,enc,graph,args,device)
-    if params != json.loads((dest/"model_params.json").read_text()):
-        raise ValueError("Checkpoint parameters differ from reconstructed architecture")
-    model.load_state_dict(torch.load(dest/"qid_model.ckpt",map_location=device,weights_only=True))
-    model.eval()
-    history = load_histories(raw_path,expected,include_difficulty=include_difficulty)
+    model, enc, fields, graph_cols = restore_context_checkpoint(run, variant, args, device)
+    # Decay already performs its own strict local-history alignment. Avoid a
+    # duplicate raw scan just to generate part-curve features it discards.
+    history = ({uid: np.empty((len(events), 0)) for uid, events in expected.items()}
+               if raw_only else load_histories(raw_path, expected, include_difficulty=include_difficulty))
     encoded = {}
     for uid, events in expected.items():
         encoded[uid] = dict(

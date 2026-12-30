@@ -19,6 +19,7 @@ from sklearn.preprocessing import StandardScaler
 from compare_part_history import (
     ROOT, VARIANTS, stream_records, record_order, context_events,
     history_for_student as part_history, metrics, design as part_design,
+    restore_context_checkpoint,
 )
 
 FEATURES = [
@@ -214,9 +215,8 @@ def probe(valid, test):
 def checkpoint_predictions(run, variant, raw_path, prepared_dir, require_cuda):
     import torch
     from torch.utils.data import DataLoader
-    from compare_context_rgcn import graph_from_encoding, make_model
     from compare_encoder_baselines import forward_field_batch
-    from pykt.benchmark.context_rgcn_data import read_selected_students, encode_field, identity, VIEWS
+    from pykt.benchmark.context_rgcn_data import read_selected_students, encode_field, identity
     from pykt.datasets.student_block_dataset import StudentBlockDataset
 
     if require_cuda and not torch.cuda.is_available():
@@ -236,17 +236,7 @@ def checkpoint_predictions(run, variant, raw_path, prepared_dir, require_cuda):
     for name in ("valid","test"):
         if sum(len(expected[u]) for u in splits[name]) != protocol["events"][name]:
             raise ValueError("Prepared event count differs from checkpoint protocol")
-    dest = run/variant
-    enc = json.loads((dest/"encoding.json").read_text())
-    fields, graph_cols = VIEWS[variant]
-    if enc["graph_indices"] != list(graph_cols) or len(enc["fields"]) != len(fields):
-        raise ValueError("Saved encoding does not match selected variant")
-    graph = graph_from_encoding(enc)
-    model, params = make_model(variant,enc,graph,args,device)
-    if params != json.loads((dest/"model_params.json").read_text()):
-        raise ValueError("Checkpoint parameters differ from reconstructed architecture")
-    model.load_state_dict(torch.load(dest/"qid_model.ckpt",map_location=device,weights_only=True))
-    model.eval()
+    model, enc, fields, graph_cols = restore_context_checkpoint(run, variant, args, device)
     history = load_histories(raw_path,expected)
     encoded = {}
     for uid, events in expected.items():

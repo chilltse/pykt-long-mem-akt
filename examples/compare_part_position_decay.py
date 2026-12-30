@@ -256,9 +256,9 @@ def checked_predictions(a, protocol, expected):
                 result.append((f["y"], f["p"]))
         print(f"Using cached raw checkpoint predictions: {cache}", flush=True)
     else:
-        # Existing canonical checkpoint replay; its curve features are discarded.
+        # Existing canonical checkpoint replay, without redundant curve extraction.
         data, replay_protocol = checkpoint_predictions(a.checkpoint_run, a.model, a.raw_file,
-                                                       a.prepared_dir, a.require_cuda)
+                                                       a.prepared_dir, a.require_cuda, raw_only=True)
         if replay_protocol != protocol:
             raise ValueError("Replay protocol mismatch")
         result = [(y, p) for y, p, _ in data]
