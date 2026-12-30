@@ -41,10 +41,14 @@ class ContextPilotTest(unittest.TestCase):
         self.assertNotIn("90",vocab[2])
         self.assertEqual(len(qs["cur"]),2)
         for variant, n_input, n_graph in (("rgcn_6",6,6),("rgcn_9",9,9),
-                                         ("rgcn_3_pre",6,3),("rgcn_3_pre_next",9,3)):
+                                         ("rgcn_3_pre",6,3),("rgcn_3_pre_next",9,3),
+                                         ("rgcn_3_cur",3,3),("rgcn_3_next",6,3)):
             enc = view_encoding(vocab,qs,variant)
             self.assertEqual(len(enc["fields"]),n_input)
             self.assertEqual(len(enc["graph_fields"]),n_graph)
+        self.assertEqual(view_encoding(vocab,qs,"rgcn_3_cur")["field_names"], list(NAMES[3:6]))
+        self.assertEqual(view_encoding(vocab,qs,"rgcn_3_next")["field_names"], list(NAMES[3:9]))
+        self.assertIs(view_encoding(vocab,qs,"rgcn_3_next")["questions"], qs["cur"])
         self.assertIs(view_encoding(vocab,qs,"rgcn_3_pre")["questions"],
                       view_encoding(vocab,qs,"rgcn_3_pre_next")["questions"])
         self.assertEqual(common_group(students["s1"][0][0],vocab,qs),2)
@@ -67,6 +71,9 @@ class ContextPilotTest(unittest.TestCase):
         self.assertEqual(len({u for g in a.values() for u in g}),40)
         self.assertTrue(all(set(a[k]) <= set(splits[k]) for k in a))
         self.assertEqual([len(v) for v in select_splits(splits,30,0,0).values()],[30,10,10])
+        full = select_splits(splits,0,0,0,1024)
+        self.assertEqual([len(v) for v in full.values()],[60,10,10])
+        self.assertEqual(set(full["train"]),set(splits["train"]))
         with self.assertRaises(ValueError):
             select_splits(splits,61,5,5)
         with tempfile.TemporaryDirectory() as tmp:

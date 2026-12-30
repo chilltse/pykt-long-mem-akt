@@ -14,6 +14,8 @@ VARIANTS = ("rgcn_6", "rgcn_9", "rgcn_3_pre", "rgcn_3_pre_next")
 VIEWS = {
     "rgcn_6": (tuple(range(6)), tuple(range(6))),
     "rgcn_9": (tuple(range(9)), tuple(range(9))),
+    "rgcn_3_cur": ((3, 4, 5), (3, 4, 5)),
+    "rgcn_3_next": (tuple(range(3, 9)), (3, 4, 5)),
     "rgcn_3_pre": (tuple(range(6)), (3, 4, 5)),
     "rgcn_3_pre_next": (tuple(range(9)), (3, 4, 5)),
 }
@@ -108,11 +110,11 @@ def select_splits(splits, train_students=30, valid_students=5, test_students=5,
     if any(not x for x in sets) or any(len(v) != len(set(v)) for v in pools.values()) or any(
             sets[i] & sets[j] for i in range(3) for j in range(i)):
         raise ValueError("Expected nonempty, student-disjoint original fold")
-    if train_students <= 0 or train_students > len(pools["train"]):
+    if train_students < 0 or train_students > len(pools["train"]):
         raise ValueError(f"Requested {train_students} training students, available {len(pools['train'])}")
     pool = pools["train"]
     random.Random(subset_seed).shuffle(pool)
-    out = {"train": pool[:train_students]}
+    out = {"train": pool[:train_students] if train_students else pool}
     for key, cap, seed in (("valid", valid_students, subset_seed),
                            ("test", test_students, subset_seed + 1)):
         if cap < 0 or cap > len(pools[key]):

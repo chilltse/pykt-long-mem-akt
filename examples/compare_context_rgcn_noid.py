@@ -2,8 +2,9 @@
 
 NoID removes learned question-ID embeddings from the RGCN base encoder only.
 The default response drift is unchanged for both arms, including PID scalars.
-Use --drift none for both arms to remove all learned question-ID parameters
-from NoID and isolate ID embeddings without the PID-dependent drift path.
+The _noid_nodrift arm removes both the learned question-ID vector and PID
+scalar/difficulty heads; _noid with response drift already implements an
+AKT-style zero-initialized scalar, not a new independent ID embedding.
 """
 import argparse
 import csv
@@ -25,22 +26,31 @@ from compare_encoder_baselines import (
 from pykt.models.akt_encoder_baselines import AKTEncoderBaseline
 from pykt.models.akt_context_rgcn import AKTContextTransitionRGCN
 
-VARIANTS = tuple(name for base in BASE_VARIANTS for name in (base, base + "_noid"))
+LEGACY_VARIANTS = tuple(name for base in BASE_VARIANTS for name in (base, base + "_noid"))
+CONTEXT_VARIANTS = (*BASE_VARIANTS, "rgcn_3_cur", "rgcn_3_next")
+VARIANTS = tuple(name for base in CONTEXT_VARIANTS
+                 for name in (base, base + "_noid", base + "_noid_nodrift"))
+DIRECTIONS = {"rgcn_3_cur": (), "rgcn_3_pre": ("pre",),
+              "rgcn_3_next": ("next",), "rgcn_3_pre_next": ("pre", "next")}
 
 
 def base_variant(variant):
-    return variant.removesuffix("_noid")
+    return variant.removesuffix("_nodrift").removesuffix("_noid")
 
 
 def uses_id(variant):
-    return not variant.endswith("_noid")
+    return variant == base_variant(variant)
+
+
+def effective_drift(variant, drift):
+    return "none" if variant.endswith("_nodrift") else drift
 
 
 def make_model(variant, encoding, graph, args, device):
     params = dict(field_sizes=[len(m)+3 for m in encoding["fields"]],
                   n_pid=len(encoding["questions"]), d_model=args.d_model,
                   d_ff=args.d_ff, n_blocks=args.n_blocks, num_attn_heads=args.num_attn_heads,
-                  field_dim=args.field_dim, drift=args.drift, dropout=args.dropout,
+                  field_dim=args.field_dim, drift=effective_drift(variant, args.drift), dropout=args.dropout,
                   l2=args.l2, seq_len=args.seq_len)
     base = base_variant(variant)
     use_id = uses_id(variant)
@@ -49,7 +59,7 @@ def make_model(variant, encoding, graph, args, device):
         model = AKTEncoderBaseline(variant="rgcn" if use_id else "rgcn_noid", graph=graph,
                                    rgcn_hidden=args.rgcn_hidden, **params)
     else:
-        directions = ("pre",) if base == "rgcn_3_pre" else ("pre", "next")
+        directions = DIRECTIONS[base]
         model = AKTContextTransitionRGCN(
             graph=graph, directions=directions, rgcn_hidden=args.rgcn_hidden, use_question_id=use_id,
             boundary_ids=[m["inf"] for m in encoding["graph_fields"]], **params)
@@ -81,7 +91,10 @@ def self_test(device):
             model, _ = make_model(variant,enc,graph,args,device)
             assert model.base_encoder.use_question_id == uses_id(variant)
             assert (model.base_encoder.question is not None) == uses_id(variant)
-            assert hasattr(model, "question_scalar") == (drift != "none")
+            actual_drift = effective_drift(variant, drift)
+            assert hasattr(model, "question_scalar") == (actual_drift != "none")
+            if actual_drift != "none":
+                assert torch.count_nonzero(model.question_scalar.weight) == 0
             blocks = []
             for uid, events in encoded.items():
                 blocks.append(dict(events, loss_mask=torch.ones(len(events["response"]),dtype=torch.bool),uid=uid))
@@ -105,20 +118,23 @@ def self_test(device):
                 if not uses_id(variant):
                     attrs = batch["attrs"].to(device)
                     pid = batch["pid"].to(device)
-                    cur = attrs[...,3:6] if variant.startswith("rgcn_3") else attrs
+                    cur = (attrs[...,model.current_start:model.current_start + 3]
+                           if variant.startswith("rgcn_3") else attrs)
                     assert torch.allclose(model.base_encoder(cur,pid),
                                           model.base_encoder(cur,torch.zeros_like(pid)),atol=1e-6)
-                    if drift == "none":
+                    if actual_drift == "none":
                         assert torch.allclose(model.encode_question(attrs,pid)[0],
                                               model.encode_question(attrs,torch.zeros_like(pid))[0],atol=1e-6)
                 if variant.startswith("rgcn_3"):
                     attrs = batch["attrs"].to(device)
                     pid = batch["pid"].to(device)
-                    role = model.has_neighbour(attrs[..., :3])
-                    assert not bool(role[0,0])
-                    assert bool(role[0,1])
-                    if base_variant(variant) == "rgcn_3_pre_next":
-                        assert not bool(model.has_neighbour(attrs[...,6:9])[0,2])
+                    if "pre" in model.directions:
+                        role = model.has_neighbour(attrs[..., :3])
+                        assert not bool(role[0,0])
+                        assert bool(role[0,1])
+                    if "next" in model.directions:
+                        start = model.current_start + 3
+                        assert not bool(model.has_neighbour(attrs[...,start:start+3])[0,2])
                     assert graph.shape[1] == 3
             print(f"PASS {variant} drift={drift} loss={loss.item():.5f}",flush=True)
 
@@ -129,11 +145,11 @@ def main():
     p.add_argument("--data_config",type=Path,default=ROOT/"configs/data_config.json")
     p.add_argument("--dataset_name",default="yousician_context")
     p.add_argument("--output_dir",type=Path,default=None,help="New directory only; default is a unique timestamped results directory")
-    p.add_argument("--models",nargs="+",choices=VARIANTS,default=list(VARIANTS))
+    p.add_argument("--models",nargs="+",choices=VARIANTS,default=list(LEGACY_VARIANTS))
     p.add_argument("--fold",type=int,default=0)
     p.add_argument("--seed",type=int,default=3407)
     p.add_argument("--subset_seed",type=int,default=1024)
-    p.add_argument("--train_students",type=int,default=30)
+    p.add_argument("--train_students",type=int,default=30,help="0 = full original training split")
     p.add_argument("--valid_students",type=int,default=5,help="0 = full holdout")
     p.add_argument("--test_students",type=int,default=5,help="0 = full holdout")
     p.add_argument("--num_epochs",type=int,default=200,help="Maximum epochs; stop sooner using existing pyKT validation AUC early stopping")
@@ -161,7 +177,7 @@ def main():
         self_test(device)
         return
     if min(args.num_epochs,args.batch_size,args.log_every,args.block_size,args.seq_len,
-           args.rgcn_hidden,args.train_students) < 1 or min(args.valid_students,args.test_students,args.cache_blocks) < 0:
+           args.rgcn_hidden) < 1 or min(args.train_students,args.valid_students,args.test_students,args.cache_blocks) < 0:
         p.error("Invalid size/cap")
     if args.cache_blocks * args.block_size < args.seq_len:
         p.error("Replay cache must cover seq_len, matching existing benchmark")
@@ -194,7 +210,8 @@ def main():
                     model_order=args.models,
                     early_stopping=dict(min_delta=0.001,patience=10,monitor="valid_auc",
                                         max_epochs=args.num_epochs),
-                    noid_scope="rgcn_base_encoder_only" if args.drift != "none" else "all_learned_question_id_parameters_removed_for_noid")
+                    noid_scope="per_model",
+                    model_drift={name:effective_drift(name,args.drift) for name in args.models})
     path = out/"protocol.json"
     write(path,protocol)
     for k,ids in splits.items():
@@ -222,7 +239,7 @@ def main():
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
         report(f"START fields={len(encoding['fields'])} graph_fields={graph.shape[1]} "
                f"graph_questions={graph.shape[0]-1} trainable_params={n_params}")
-        report(f"question_id={uses_id(variant)} drift={args.drift}; "
+        report(f"question_id={uses_id(variant)} drift={params['drift']}; "
                f"max_epochs={args.num_epochs} patience=10 min_delta=0.001")
         start = time.monotonic()
         best_epoch,history = train_logged(model,train,valid,opt,args,dest,report)
@@ -233,7 +250,7 @@ def main():
         epochs_run = len(history)
         stop_reason = "early_stopping" if epochs_run-best_epoch >= 10 else "max_epochs"
         m = dict(model=variant,context_variant=base_variant(variant),use_question_id=uses_id(variant),
-                 drift=args.drift,best_epoch=best_epoch,epochs_run=epochs_run,stop_reason=stop_reason,
+                 drift=params["drift"],best_epoch=best_epoch,epochs_run=epochs_run,stop_reason=stop_reason,
                  training_seconds=seconds,
                  trainable_parameters=n_params,graph_questions=graph.shape[0]-1,
                  graph_fields=graph.shape[1],input_fields=len(encoding["fields"]),

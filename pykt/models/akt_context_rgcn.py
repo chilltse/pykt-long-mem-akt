@@ -15,19 +15,21 @@ from .akt_encoder_baselines import TypedRGCN
 class AKTContextTransitionRGCN(AKTFMKC):
     def __init__(self, *, field_sizes, n_pid, graph, directions, rgcn_hidden=32,
                  boundary_ids, use_question_id=True, **kwargs):
-        if directions not in (("pre",), ("pre", "next")):
+        if directions not in ((), ("pre",), ("next",), ("pre", "next")):
             raise ValueError("Invalid transition directions")
-        base_sizes = list(field_sizes[3:6])
-        expected = 6 if directions == ("pre",) else 9
+        current_start = 3 if "pre" in directions else 0
+        base_sizes = list(field_sizes[current_start:current_start + 3])
+        expected = 3 * (1 + len(directions))
         if len(field_sizes) != expected or any(
                 n != base_sizes[i % 3] for i, n in enumerate(field_sizes)):
-            raise ValueError("Require 6/9 attributes with shared three-type vocab IDs")
+            raise ValueError("Require 3/6/9 attributes with shared three-type vocab IDs")
         if tuple(graph.shape) != (n_pid + 1, 3) or n_pid < 1:
             raise ValueError("Expected current-three training graph")
         super().__init__(field_sizes=base_sizes, n_pid=n_pid, **kwargs)
         # Forward accepts the score context, but inherited Rasch/response
         # drift heads operate on the *current* three fields and base PID only.
         self.num_fields = expected
+        self.current_start = current_start
         del self.base_head
         self.directions = directions
         self.base_encoder = TypedRGCN(base_sizes, self.response_embedding.embedding_dim,
@@ -58,10 +60,11 @@ class AKTContextTransitionRGCN(AKTFMKC):
         return (attrs != 0).any(-1) & ~(attrs == self.boundary_ids).all(-1)
 
     def encode_question(self, attrs, pid):
-        current = attrs[..., 3:6]
-        roles = [current, attrs[..., :3]]
-        if "next" in self.directions:
-            roles.append(attrs[..., 6:9])
+        current = attrs[..., self.current_start:self.current_start + 3]
+        roles = [current]
+        for direction in self.directions:
+            start = 0 if direction == "pre" else self.current_start + 3
+            roles.append(attrs[..., start:start + 3])
         # One RGCN call for all roles: global skill messages are computed once.
         role_attrs = torch.stack(roles, dim=-2)
         role_pids = torch.stack([pid, *[self.neighbour_pid(a) for a in roles[1:]]], dim=-1)
