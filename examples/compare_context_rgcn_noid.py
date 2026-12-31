@@ -35,7 +35,10 @@ DIRECTIONS = {"rgcn_3_cur": (), "rgcn_3_pre": ("pre",),
 
 
 def base_variant(variant):
-    return variant.removesuffix("_nodrift").removesuffix("_noid")
+    for suffix in ("_nodrift", "_noid"):
+        if variant.endswith(suffix):
+            variant = variant[:-len(suffix)]
+    return variant
 
 
 def uses_id(variant):
