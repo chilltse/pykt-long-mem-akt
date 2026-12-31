@@ -54,6 +54,13 @@ def make_model(variant, encoding, graph, args, device):
                   l2=args.l2, seq_len=args.seq_len)
     base = base_variant(variant)
     use_id = uses_id(variant)
+    rank = getattr(args, "transition_rank", 0)
+    if rank:
+        if base not in DIRECTIONS or not DIRECTIONS[base]:
+            raise ValueError("Low-rank mode requires a transition-based RGCN")
+        # Record in model_params.json only for low-rank runs; old dense
+        # checkpoints keep their exact previous metadata and state keys.
+        params["transition_rank"] = rank
     if base in ("rgcn_6", "rgcn_9"):
         # Existing baseline architecture; distinct field relations and tables.
         model = AKTEncoderBaseline(variant="rgcn" if use_id else "rgcn_noid", graph=graph,
@@ -66,7 +73,7 @@ def make_model(variant, encoding, graph, args, device):
     return model.to(device), params
 
 
-def self_test(device):
+def self_test(device, transition_rank=0):
     """Exercise the real AKT backbone, both drift modes, masks and relation paths."""
     from types import SimpleNamespace
     def event(pre, cur, nxt, response):
@@ -82,10 +89,14 @@ def self_test(device):
     assert "c" not in vocab[0]
     assert groups["held"][0] == 2
     args = SimpleNamespace(d_model=16, d_ff=32, n_blocks=1, num_attn_heads=2,
-                           field_dim=4, rgcn_hidden=4, seq_len=4, dropout=0., l2=1e-5)
+                           field_dim=4, rgcn_hidden=4, seq_len=4, dropout=0., l2=1e-5,
+                           transition_rank=transition_rank)
     for drift in ("none", "response"):
         args.drift = drift
         for variant in VARIANTS:
+            if transition_rank and base_variant(variant) not in (
+                    "rgcn_3_pre", "rgcn_3_pre_next", "rgcn_3_next"):
+                continue
             encoded, enc = encode_view(students,vocab,qmaps,groups,base_variant(variant))
             graph = graph_from_encoding(enc)
             model, _ = make_model(variant,enc,graph,args,device)
@@ -104,8 +115,20 @@ def self_test(device):
             loss.backward()
             if variant.startswith("rgcn_3"):
                 for relation in model.transition.values():
-                    assert relation.weight.grad is not None
-                    assert torch.isfinite(relation.weight.grad).all()
+                    for parameter in relation.parameters():
+                        assert parameter.grad is not None
+                        assert torch.isfinite(parameter.grad).all()
+                    if transition_rank:
+                        assert isinstance(relation, torch.nn.Sequential)
+                        down, up = relation
+                        d = args.d_model
+                        assert sum(p.numel() for p in relation.parameters()) == 2 * d * transition_rank
+                        x = torch.randn(2, d, device=device)
+                        with torch.no_grad():
+                            assert torch.allclose(relation(x), x @ (up.weight @ down.weight).T,
+                                                  atol=1e-6, rtol=1e-5)
+                    else:
+                        assert isinstance(relation, torch.nn.Linear)
             model.eval()
             with torch.no_grad():
                 original, labels, _ = forward_field_batch(model,batch)
@@ -160,6 +183,8 @@ def main():
     p.add_argument("--num_attn_heads",type=int,default=8)
     p.add_argument("--field_dim",type=int,default=32)
     p.add_argument("--rgcn_hidden",type=int,default=32)
+    p.add_argument("--transition_rank", type=int, default=0,
+                   help="0 = original dense transitions; positive k = independent rank-k maps")
     p.add_argument("--drift",choices=["none","shared","response"],default="response")
     p.add_argument("--dropout",type=float,default=.2)
     p.add_argument("--l2",type=float,default=1e-5)
@@ -173,9 +198,16 @@ def main():
     if args.require_cuda and not torch.cuda.is_available():
         p.error("CUDA requested but unavailable")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.transition_rank < 0 or args.transition_rank > args.d_model:
+        p.error("transition_rank must be in [0, d_model]")
     if args.self_test:
-        self_test(device)
+        toy_rank = min(args.transition_rank, 8)
+        print(f"Self-test uses toy d_model=16, transition_rank={toy_rank}", flush=True)
+        self_test(device, transition_rank=toy_rank)
         return
+    if args.transition_rank and any(base_variant(v) not in DIRECTIONS or
+                                    not DIRECTIONS[base_variant(v)] for v in args.models):
+        p.error("Low-rank mode requires transition-based models (pre, next, pre_next)")
     if min(args.num_epochs,args.batch_size,args.log_every,args.block_size,args.seq_len,
            args.rgcn_hidden) < 1 or min(args.train_students,args.valid_students,args.test_students,args.cache_blocks) < 0:
         p.error("Invalid size/cap")
@@ -188,7 +220,8 @@ def main():
     # Reserve a fresh run directory before loading data; no existing output can be overwritten.
     if args.output_dir is None:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        args.output_dir = Path("results") / f"context_rgcn_id_noid_train{args.train_students}_fold{args.fold}_seed{args.seed}_{stamp}"
+        rank_tag = f"_rank{args.transition_rank}" if args.transition_rank else ""
+        args.output_dir = Path("results") / f"context_rgcn_id_noid_train{args.train_students}{rank_tag}_fold{args.fold}_seed{args.seed}_{stamp}"
     out = args.output_dir.resolve()
     out.mkdir(parents=True,exist_ok=False)
     print(f"New run directory: {out}",flush=True)
@@ -239,7 +272,7 @@ def main():
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
         report(f"START fields={len(encoding['fields'])} graph_fields={graph.shape[1]} "
                f"graph_questions={graph.shape[0]-1} trainable_params={n_params}")
-        report(f"question_id={uses_id(variant)} drift={params['drift']}; "
+        report(f"question_id={uses_id(variant)} drift={params['drift']} transition_rank={args.transition_rank}; "
                f"max_epochs={args.num_epochs} patience=10 min_delta=0.001")
         start = time.monotonic()
         best_epoch,history = train_logged(model,train,valid,opt,args,dest,report)
@@ -250,7 +283,7 @@ def main():
         epochs_run = len(history)
         stop_reason = "early_stopping" if epochs_run-best_epoch >= 10 else "max_epochs"
         m = dict(model=variant,context_variant=base_variant(variant),use_question_id=uses_id(variant),
-                 drift=params["drift"],best_epoch=best_epoch,epochs_run=epochs_run,stop_reason=stop_reason,
+                 drift=params["drift"],transition_rank=args.transition_rank,best_epoch=best_epoch,epochs_run=epochs_run,stop_reason=stop_reason,
                  training_seconds=seconds,
                  trainable_parameters=n_params,graph_questions=graph.shape[0]-1,
                  graph_fields=graph.shape[1],input_fields=len(encoding["fields"]),
@@ -268,7 +301,7 @@ def main():
                 continue
             v = json.loads(mp.read_text())
             rows.append(dict(model=name,context_variant=v["context_variant"],use_question_id=v["use_question_id"],
-                             drift=v["drift"],input_fields=v["input_fields"],graph_fields=v["graph_fields"],
+                             drift=v["drift"],transition_rank=v.get("transition_rank",0),input_fields=v["input_fields"],graph_fields=v["graph_fields"],
                              graph_questions=v["graph_questions"],best_epoch=v["best_epoch"],
                              epochs_run=v["epochs_run"],stop_reason=v["stop_reason"],
                              valid_auc=v["validation"]["overall"]["auc"],test_auc=v["test"]["overall"]["auc"],
