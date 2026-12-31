@@ -28,7 +28,7 @@ nvidia-smi
 python -u compare_context_rgcn_noid.py \
     --dataset_name yousician_context \
     --fold "$fold" --seed "$seed" --subset_seed 1024 \
-    --train_students 0 --valid_students 0 --test_students 0 \
+    --train_students 480 --valid_students 80 --test_students 80 \
     --models "$model" --drift response \
     --num_epochs "${MAX_EPOCHS:-200}" --batch_size 8 \
     --block_size 128 --cache_blocks 1 --seq_len 128 \

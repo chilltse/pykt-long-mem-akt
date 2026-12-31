@@ -32,6 +32,14 @@ NAMES = ("raw", "calibrated", "count_last_acc", "all_three",
          "all_three_position_last", "all_three_position_acc", "all_three_position_both")
 
 
+def normalize_full(value):
+    if type(value) is bool:
+        return value
+    if isinstance(value, str):
+        return {"t": True, "f": False}.get(value.strip().lower())
+    return None
+
+
 def position_keys(record, events):
     """Raw index + hash of static score prefix; no responses enter the hash.
 
@@ -39,7 +47,7 @@ def position_keys(record, events):
     cross-part matching. Prefix permits a truncated suffix, not shifted starts.
     """
     from pykt.preprocess.yousician_preprocess_kc_fmkc_standard import _events_to_event_rows
-    full = record.get("is_played_in_full")
+    full = normalize_full(record.get("is_played_in_full"))
     if type(full) is not bool:
         return [None] * len(events)
     raw = record["events_data"]
@@ -82,7 +90,7 @@ def history_for_student(records, expected, event_fn=context_events, key_fn=posit
             stop = offset + len(events)
             if events != expected[offset:stop]:
                 raise ValueError(f"Context alignment mismatch at {offset}")
-            full = rec.get("is_played_in_full")
+            full = normalize_full(rec.get("is_played_in_full"))
             if type(full) is bool:
                 scope = (rec["exercise_id"], int(rec["exercise_part_index"]), full)
                 keys = key_fn(rec, events)
@@ -302,6 +310,14 @@ def self_test():
     key = lambda r,e:r["keys"]
     expected = [e for r in a for e in ev(r)]
     f = history_for_student(a,expected,ev,key)
+    a_strings = [
+        dict(r, is_played_in_full="t" if r["is_played_in_full"] else "f")
+        for r in a
+    ]
+    np.testing.assert_equal(
+        f, history_for_student(a_strings, expected, ev, key)
+    )
+
     np.testing.assert_equal(f[:,:3],part_history(a,expected,event_fn=ev))
     # offsets 0,1 initial; 2/3/4 independent full/part/exercise
     assert (f[:5,5] == 0).all()

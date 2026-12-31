@@ -6,10 +6,17 @@ examples/pred_wandbs/
 examples/saved_model/
 examples/start_predict.sh
 examples/wandb/
+examples/results/
+scripts/yousician_benchmark/benchmark_output/
+encoder_pilot_v3_221241/
+docs/tse/trial_predict/
 dist/
 *.egg-info/
 *.pyc
+*.out
+*.tar.gz
 *.pkl
+examples/exp_akt_dual*/
 saved_model
 build/
 .vscode/

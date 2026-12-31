@@ -500,5 +500,88 @@
         "dataset_name": "pianokt",
         "question_identity": "kc_vector_json_v1",
         "category_encoding": "typed_json_scalar_v1"
+    },
+    "yousician_context": {
+        "dataset_format": "student_fields_v1",
+        "student_file": "student_sequences.json",
+        "fold_file": "student_fold_{fold}.json",
+        "folds": [
+            0,
+            1,
+            2,
+            3,
+            4
+        ],
+        "field_names": [
+            "prev_frets",
+            "prev_strings",
+            "prev_duration",
+            "frets",
+            "strings",
+            "duration",
+            "next_frets",
+            "next_strings",
+            "next_duration"
+        ],
+        "split_seed": 1024,
+        "input_type": [
+            "questions",
+            "attributes"
+        ],
+        "emb_path": "",
+        "dpath": "../data/yousician_context",
+        "dataset_name": "yousician_context",
+        "skipped_records": 0,
+        "question_identity": "kc_vector_context_v1",
+        "audit_file": "preprocess_audit.json",
+        "response_schema": "legacy_binary_v1",
+        "response_policy": "reject_reason_0_correct_all_others_incorrect",
+        "base_field_names": [
+            "frets",
+            "strings",
+            "duration"
+        ],
+        "field_groups": [
+            "frets",
+            "strings",
+            "duration",
+            "frets",
+            "strings",
+            "duration",
+            "frets",
+            "strings",
+            "duration"
+        ],
+        "field_group_indices": [
+            0,
+            1,
+            2,
+            0,
+            1,
+            2,
+            0,
+            1,
+            2
+        ],
+        "base_question_indices": [
+            3,
+            4,
+            5
+        ],
+        "context_offsets": [
+            -1,
+            -1,
+            -1,
+            0,
+            0,
+            0,
+            1,
+            1,
+            1
+        ],
+        "context_boundary_token": "inf",
+        "duration_unit": "centisecond",
+        "duration_kind": "notated_categorical",
+        "context_source": "score_only_within_exercise_record"
     }
 }
