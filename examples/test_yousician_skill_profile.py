@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pykt.benchmark.ukulele_skill_tags import SkillTagger, SKILLS, parse_event, load_chord_db
+from pykt.benchmark.ukulele_skill_tags import SkillTagger, SKILLS, parse_event, load_chord_db, feasible_hand_interval, minimum_position_shift
 from pykt.benchmark.yousician_skill_stats import Catalog, tag_record, write_reports
 
 
@@ -45,10 +45,30 @@ class SkillTests(unittest.TestCase):
     def test_shift_shape(self):
         a,b = self.event([2,2,2,4]),self.event([5,5,5,7])
         p=self.t.profile(b,a)
-        self.assertEqual((p.difficulty[5],p.difficulty[6]),(3,0))
+        self.assertEqual((p.difficulty[5],p.difficulty[6]),(2,0))
         self.assertEqual(p.q[5:7],(1,0))
         self.assertEqual(self.t.profile(b,a,False).known[5:8],(0,0,0))
         self.assertEqual(self.t.profile(b,self.event([0,0,0,0])).known[5],0)
+
+    def test_shift_interval(self):
+        def single(f):
+            return self.event([f,0,0,0], [0])
+        self.assertEqual(feasible_hand_interval(single(1)), (1,1))
+        self.assertEqual(feasible_hand_interval(single(4)), (1,4))
+        for f, distance in ((1,0),(3,0),(4,0),(5,1),(7,3)):
+            a, b = single(1), single(f)
+            self.assertEqual(minimum_position_shift(a,b), distance)
+            self.assertEqual(minimum_position_shift(b,a), distance)
+            p = self.t.profile(b,a)
+            self.assertEqual((p.q[5],p.known[5],p.difficulty[5]),
+                             (int(distance >= 1),1,distance))
+        for a,b in ((single(0),single(5)),(single(5),single(0)),
+                    (self.event([1,5,0,0]),single(5))):
+            self.assertIsNone(minimum_position_shift(a,b))
+            p = self.t.profile(b,a)
+            self.assertEqual((p.q[5],p.known[5],p.difficulty[5]),(0,0,None))
+        a,b=self.event([2,3,4,0]),self.event([5,6,7,0])
+        self.assertEqual(minimum_position_shift(a,b),2)
 
     def test_context(self):
         p=self.t.from_context(["inf"]*3+["0^0^0^7","3","10"]+["inf"]*3)

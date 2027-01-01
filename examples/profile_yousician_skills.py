@@ -75,6 +75,7 @@ def main():
                     users=len(catalog.users), scopes=len(catalog.scopes),
                     exercises=len(set(k[0] for k in catalog.scopes)),
                     score_scope="exercise_id + exercise_part_index + exact full flag + raw index + static prefix hash",
+                    position_shift="minimum distance between feasible hand-anchor intervals; unknown for all-open, infeasible span or missing adjacency",
                     timing="duration centiseconds; short_duration is exact equality to short_duration_cs; no measured IOI",
                     missing_policy="q=0/known=0 means unknown; report denominators separately",
                     cache=tagger.profile.cache_info()._asdict())

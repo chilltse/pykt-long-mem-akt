@@ -1,4 +1,4 @@
-# Yousician Ukulele Skill Profile V2
+# Yousician Ukulele Skill Profile V3
 
 Designed against branch feature/akt_aktfm_experiment. No existing scripts,
 training data, checkpoints or baseline files are modified. Python 3.7+.
@@ -7,8 +7,8 @@ CPU only. Reuses canonical _events_to_event_rows and stream_records.
 From repo root:
 ```bash
 python examples/test_yousician_skill_profile.py
-python examples/profile_yousician_skills.py --max_records 1000 --export_positions
-python examples/profile_yousician_skills.py --export_positions
+python examples/profile_yousician_skills.py --max_records 1000 --stretch_min 2 --export_positions
+python examples/profile_yousician_skills.py --stretch_min 2 --export_positions
 ```
 
 Default raw path: data/yousician_full/yousician_ukulele.json.
@@ -22,8 +22,15 @@ high_position, position_shift, chord_transition, string_crossing,
 short_duration. All thresholds and the exact duration target are CLI flags.
 The q bit is only positive when known. known=0 is unknown/not applicable;
 don't train as a confirmed negative. Difficulty values are NOT a calibrated
-scale; they have different units. Position shift is an anchor proxy, shape
-effort normalizes by anchor and penalizes pressed-string changes. Crossing is
+scale; they have different units. Position shift is the minimum pairwise
+distance between feasible hand anchor intervals [max(1, max_pressed_fret -
+shift_hand_span), min_pressed_fret]. Default shift_hand_span=3 assumes a
+four-fret window, and shift_min=1 marks any necessary displacement. Overlap
+means no necessary displacement under this assumption, not proof of no motion.
+All-open events, impossible intervals (span > shift_hand_span), and missing
+adjacency remain unknown. This is not a globally optimized hand trajectory.
+Shape effort still normalizes by the lowest pressed fret and penalizes
+pressed-string changes. Crossing is
 known only for adjacent single-note events. Short duration is exactly 10cs
 by default (not <=10cs). Its raw difficulty remains inverse duration in Hz,
 not a monotone score for the exact duration category. No rapid motor proxy.

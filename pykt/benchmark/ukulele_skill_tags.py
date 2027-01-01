@@ -11,18 +11,19 @@ from pathlib import Path
 SKILLS = ("single_note", "chord", "barre", "finger_stretch", "high_position",
           "position_shift", "chord_transition", "string_crossing",
           "short_duration")
-VERSION = "ukulele_skill_v2"
+VERSION = "ukulele_skill_v3"
 
 
 @dataclass(frozen=True)
 class SkillConfig:
     stretch_min: int = 3
     high_position_min: int = 5
-    shift_min: int = 3
+    shift_min: int = 1
     chord_effort_min: float = 1.0
     finger_change_cost: float = 1.0
     string_cross_min: int = 1
     short_duration_cs: int = 10
+    shift_hand_span: int = 3  # four consecutive frets; a modeling assumption
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,31 @@ def parse_event(frets, strings, duration):
     except (ValueError, TypeError):
         d = None
     return Event(tuple(f[i] if i in s else None for i in range(4)), d)
+
+
+def feasible_hand_interval(event, hand_span=3):
+    """Allowed anchor interval for a contiguous hand_span+1-fret window.
+
+    All-open events have no observable fretting anchor. Shapes wider than
+    the assumed window have no feasible interval in this model. Both give
+    None, not a fabricated movement or a confirmed negative.
+    """
+    if hand_span < 0:
+        raise ValueError("hand_span must be nonnegative")
+    frets = event.pressed.values()
+    if not frets:
+        return None
+    low, high = max(1, max(frets) - hand_span), min(frets)
+    return (low, high) if low <= high else None
+
+
+def minimum_position_shift(previous, current, hand_span=3):
+    """Minimum necessary pairwise anchor displacement, not actual motion."""
+    old = feasible_hand_interval(previous, hand_span)
+    new = feasible_hand_interval(current, hand_span)
+    if old is None or new is None:
+        return None
+    return max(0, new[0] - old[1], old[0] - new[1])
 
 
 def load_chord_db(path):
@@ -156,8 +182,7 @@ class SkillTagger:
         if previous is not None and adjacent:
             old = previous.pressed
             old_anchor = previous.anchor
-            if anchor is not None and old_anchor is not None:
-                shift = abs(anchor - old_anchor)
+            shift = minimum_position_shift(previous, current, c.shift_hand_span)
             # Shape change independent of global fret shift. Open vs absent
             # do not invent a placement. Enter/leave pressed strings cost 1.
             if len(previous.played) >= 2 or n >= 2:
