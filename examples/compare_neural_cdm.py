@@ -1,0 +1,311 @@
+"""Paired static NeuralCDM Experiment B, using original student-disjoint Yousician fold."""
+import argparse
+import csv
+import gzip
+import json
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+import random
+import sys
+import time
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+from sklearn.metrics import roc_auc_score, average_precision_score, log_loss
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from pykt.benchmark.yousician_cdm_data import prepare, aggregate, training_arrays
+from pykt.benchmark.ukulele_skill_tags import SKILLS, VERSION
+from pykt.models.neural_cdm import NeuralCDM
+from compare_part_history import stream_records
+
+MODELS = ("NeuralCDM-All", "NeuralCDM-Q")
+
+
+def json_write(path, obj):
+    path.write_text(json.dumps(obj, indent=2, allow_nan=False))
+
+
+def csv_write(path, rows):
+    if not rows:
+        return
+    with path.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+
+
+def metric(y, p):
+    if not len(y):
+        return dict(events=0, auc=None, acc=None, bce=None, error_pr_auc=None)
+    two = len(np.unique(y)) == 2
+    return dict(events=int(len(y)), auc=float(roc_auc_score(y,p)) if two else None,
+                acc=float(np.mean((p >= .5) == y)),
+                bce=float(log_loss(y,np.clip(p.astype(np.float64),1e-7,1-1e-7),labels=[0,1])),
+                error_pr_auc=float(average_precision_score(1-y,1-p)) if two else None)
+
+
+def reset_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def tensor(x, device, dtype):
+    return torch.as_tensor(x, dtype=dtype, device=device)
+
+
+def calibration(model, s, q_table, prior, args, device):
+    """Only optimize a new nine-dimensional user logit vector on seen support."""
+    end = s["support_end"]
+    ids, y = s["id"][:end], s["y"][:end]
+    seen = ids > 0
+    if not seen.any():
+        return prior.clone(), 0
+    unique, rate, counts = aggregate(ids[seen], y[seen])
+    i = tensor(unique, device, torch.long)
+    targets = tensor(rate, device, torch.float32)
+    weights = tensor(counts, device, torch.float32)
+    q = q_table[i]
+    theta = prior.clone().detach().requires_grad_(True)
+    opt = torch.optim.Adam([theta], lr=args.calibration_lr)
+    # Shared model frozen by evaluate(). Aggregate identical seen items to
+    # preserve the exact response BCE, no gradients or labels from query.
+    for _ in range(args.calibration_steps):
+        opt.zero_grad()
+        for lo in range(0, len(i), args.batch_size):
+            sl = slice(lo,lo+args.batch_size)
+            pred = model.logits(theta, i[sl], q[sl])
+            loss = (F.binary_cross_entropy_with_logits(pred, targets[sl], reduction="none")*weights[sl]).sum()/weights.sum()
+            loss.backward()
+        (args.calibration_l2*(theta-prior).square().mean()).backward()
+        opt.step()
+    return theta.detach(), int(seen.sum())
+
+
+def evaluate(model, data, split, model_q, q_table, args, device, details=False):
+    model.eval()
+    original = [p.requires_grad for p in model.parameters()]
+    for p in model.parameters():
+        p.requires_grad_(False)
+    prior, cold = model.priors(q_table)
+    parts = {k:[] for k in ("y","p","seen","cat","uid","event")}
+    profiles = []
+    try:
+        for u, uid in enumerate(data["splits"][split]):
+            s = data["students"][uid]
+            end = s["support_end"]
+            if end is None:
+                continue
+            theta, calibrated_n = calibration(model,s,q_table,prior,args,device)
+            query_id, cat, y = s["id"][end:], s["item"][end:], s["y"][end:]
+            probs = []
+            with torch.no_grad():
+                for lo in range(0,len(y),args.batch_size):
+                    sl = slice(lo,lo+args.batch_size)
+                    i = tensor(query_id[sl],device,torch.long)
+                    q = tensor(model_q[cat[sl]],device,torch.float32)
+                    probs.append(model.logits(theta,i,q,cold=cold).sigmoid().cpu().numpy())
+            prob = np.concatenate(probs)
+            n = len(y)
+            for k,val in (("y",y),("p",prob),("seen",query_id>0),("cat",cat),
+                          ("uid",np.full(n,u,np.int32)),("event",np.arange(end,end+n,dtype=np.int32))):
+                parts[k].append(val)
+            if details:
+                row = dict(split=split,user_id=uid,support_events=end,calibrated_seen_events=calibrated_n,
+                           query_events=n, cold_support_events=end-calibrated_n)
+                active = data["q"][s["item"][:end][s["id"][:end]>0]].sum(axis=0)
+                row.update({name:float(v) for name,v in zip(SKILLS,theta.sigmoid().cpu().numpy())})
+                row.update({"support_"+name:int(v) for name,v in zip(SKILLS,active)})
+                profiles.append(row)
+    finally:
+        for p, flag in zip(model.parameters(),original):
+            p.requires_grad_(flag)
+    if not parts["y"]:
+        raise ValueError("No evaluable students with >=2 chronological session groups for "+split)
+    result = {k:np.concatenate(v) for k,v in parts.items()}
+    y,p,seen = result["y"],result["p"],result["seen"]
+    scores = dict(overall=metric(y,p),seen=metric(y[seen],p[seen]),unseen=metric(y[~seen],p[~seen]))
+    if details:
+        scores["skill"] = {name:metric(y[mask],p[mask]) for j,name in enumerate(SKILLS)
+                           for mask in [data["q"][result["cat"],j].astype(bool)]}
+    return scores,profiles,result
+
+
+def train_model(name, data, arrays, args, out, device):
+    reset_seed(args.seed)
+    model_q = np.ones_like(data["q"]) if name == MODELS[0] else data["q"]
+    q_train = np.concatenate((np.zeros((1,len(SKILLS)),np.uint8),model_q[data["seen"]]),axis=0)
+    q_table = tensor(q_train,device,torch.float32)
+    model = NeuralCDM(len(data["splits"]["train"]),len(data["seen"]),len(SKILLS),
+                      hidden=(args.hidden1,args.hidden2)).to(device)
+    optimizer = torch.optim.Adam(model.parameters(),lr=args.learning_rate)
+    u,i,y,n = [tensor(a,device,d) for a,d in zip(arrays,(torch.long,torch.long,torch.float32,torch.float32))]
+    rng = np.random.RandomState(args.seed)
+    wmean = float(arrays[-1].mean())
+    start = time.time()
+    best, best_epoch, best_state, history = -float("inf"),0,None,[]
+    for epoch in range(1,args.num_epochs+1):
+        model.train()
+        perm = rng.permutation(len(y))
+        total_loss = 0.
+        for lo in range(0,len(y),args.batch_size):
+            ix = tensor(perm[lo:lo+args.batch_size],device,torch.long)
+            optimizer.zero_grad()
+            logits = model(u[ix],i[ix],q_table[i[ix]])
+            weighted = F.binary_cross_entropy_with_logits(logits,y[ix],reduction="none")*n[ix]
+            # Uniform aggregate-pair sampling; scale by global mean count to
+            # keep an unbiased gradient for per-interaction objective.
+            (weighted.mean()/wmean).backward()
+            optimizer.step()
+            total_loss += float(weighted.detach().sum().cpu())
+        scores,_,_ = evaluate(model,data,"valid",model_q,q_table,args,device)
+        v = scores["overall"]
+        monitor = v["auc"] if v["auc"] is not None else -v["bce"]
+        history.append(dict(epoch=epoch,train_bce=total_loss/float(arrays[-1].sum()),
+                            valid_auc=v["auc"],valid_acc=v["acc"],valid_bce=v["bce"]))
+        print(name,history[-1],flush=True)
+        if monitor > best + args.min_delta:
+            best,best_epoch = monitor,epoch
+            best_state = {k:v.detach().cpu().clone() for k,v in model.state_dict().items()}
+        if epoch-best_epoch >= args.patience:
+            break
+    if best_state is None:
+        raise RuntimeError("No finite validation score")
+    model.load_state_dict(best_state)
+    torch.save(best_state,out/"model.pt")
+    csv_write(out/"history.csv",history)
+    student_rows, skill_rows, results = [], [], {}
+    train_abilities = model.student.weight.detach().sigmoid().cpu().numpy()
+    for uid,theta in zip(data["splits"]["train"],train_abilities):
+        s = data["students"][uid]
+        row = dict(split="train",user_id=uid,support_events=len(s["y"]),calibrated_seen_events=len(s["y"]),
+                   query_events=0,cold_support_events=0)
+        row.update({k:float(v) for k,v in zip(SKILLS,theta)})
+        row.update({"support_"+k:int(v) for k,v in zip(SKILLS,data["q"][s["item"]].sum(axis=0))})
+        student_rows.append(row)
+    for split in ("valid","test"):
+        scores, profiles, predictions = evaluate(model,data,split,model_q,q_table,args,device,details=True)
+        results[split] = scores
+        student_rows.extend(profiles)
+        for skill,s in scores["skill"].items():
+            skill_rows.append(dict(split=split,skill=skill,**s))
+        # Canonical within-student event indices enable exact same-query KT comparison.
+        np.savez_compressed(str(out/(split+"_predictions.npz")),**predictions)
+        print(name,split,scores["overall"],"seen",scores["seen"],"unseen",scores["unseen"],flush=True)
+    csv_write(out/"student_profiles.csv",student_rows)
+    csv_write(out/"skill_metrics.csv",skill_rows)
+    d = model.difficulty.weight.detach().sigmoid().cpu().numpy()
+    a = model.discrimination.weight.detach().sigmoid().cpu().numpy()
+    with (out/"item_difficulty.csv").open("w",newline="") as f:
+        writer=csv.writer(f)
+        writer.writerow(["item_id","catalogue_id","discrimination",*SKILLS])
+        for item,cat in enumerate(data["seen"],1):
+            writer.writerow([item,int(cat),float(a[item,0]),*[float(d[item,j]) if q_train[item,j] else "" for j in range(len(SKILLS))]])
+    json_write(out/"metrics.json",results)
+    row = dict(model=name,best_epoch=best_epoch,epochs_run=len(history),
+               trainable_parameters=sum(p.numel() for p in model.parameters()),seconds=time.time()-start)
+    for split,r in results.items():
+        for group in ("overall","seen","unseen"):
+            prefix=split if group=="overall" else split+"_"+group
+            row.update({prefix+"_"+k:v for k,v in r[group].items()})
+    return row
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--data_config",type=Path,default=ROOT/"configs/data_config.json")
+    p.add_argument("--dataset_name",default="yousician_context")
+    p.add_argument("--raw_file",type=Path,default=ROOT/"data/yousician_full/yousician_ukulele.json")
+    p.add_argument("--output_dir",type=Path)
+    p.add_argument("--fold",type=int,default=0)
+    p.add_argument("--seed",type=int,default=3407)
+    p.add_argument("--subset_seed",type=int,default=1024)
+    p.add_argument("--train_students",type=int,default=100,help="0 = full original train split")
+    p.add_argument("--valid_students",type=int,default=5,help="0 = full original validation split")
+    p.add_argument("--test_students",type=int,default=5,help="0 = full original test split")
+    p.add_argument("--num_epochs",type=int,default=40)
+    p.add_argument("--patience",type=int,default=5)
+    p.add_argument("--min_delta",type=float,default=.0001)
+    p.add_argument("--batch_size",type=int,default=2048)
+    p.add_argument("--learning_rate",type=float,default=.001)
+    p.add_argument("--hidden1",type=int,default=512)
+    p.add_argument("--hidden2",type=int,default=256)
+    p.add_argument("--support_fraction",type=float,default=.3)
+    p.add_argument("--calibration_steps",type=int,default=20)
+    p.add_argument("--calibration_lr",type=float,default=.05)
+    p.add_argument("--calibration_l2",type=float,default=.001)
+    p.add_argument("--stretch_min",type=int,default=2)
+    p.add_argument("--shift_min",type=int,default=1)
+    p.add_argument("--shift_hand_span",type=int,default=3)
+    p.add_argument("--chord_db",type=Path)
+    p.add_argument("--device",choices=("auto","cuda","cpu"),default="auto")
+    p.add_argument("--log_every",type=int,default=10000)
+    p.add_argument("--models",nargs="+",choices=MODELS,default=list(MODELS))
+    args=p.parse_args()
+    if (not 0 < args.support_fraction < 1 or min(args.batch_size,args.num_epochs,args.patience,
+            args.hidden1,args.hidden2,args.calibration_steps,args.stretch_min,args.shift_min,args.shift_hand_span) < 1
+            or min(args.train_students,args.valid_students,args.test_students,args.log_every,args.calibration_l2,args.min_delta)<0
+            or min(args.learning_rate,args.calibration_lr)<=0 or len(set(args.models))!=len(args.models)):
+        p.error("Invalid experiment parameters")
+    device=torch.device(("cuda" if torch.cuda.is_available() else "cpu") if args.device=="auto" else args.device)
+    if device.type=="cuda" and not torch.cuda.is_available():
+        p.error("CUDA unavailable")
+    if args.output_dir is None:
+        stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        args.output_dir=ROOT/"examples/results"/("neural_cdm_b_train%d_fold%d_seed%d_%s"%(args.train_students,args.fold,args.seed,stamp))
+    out=args.output_dir.resolve()
+    out.mkdir(parents=True,exist_ok=False)
+    print("New run:",out,"Device:",device,flush=True)
+    config=json.loads(args.data_config.read_text())[args.dataset_name]
+    data=prepare(config,args.fold,(args.train_students,args.valid_students,args.test_students),
+                 args.subset_seed,ROOT/"examples",args.raw_file,stream_records,args.support_fraction,
+                 args.stretch_min,args.shift_min,args.shift_hand_span,args.chord_db,args.log_every)
+    arrays=training_arrays(data)
+    protocol=dict(args={k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()},
+                  skills=SKILLS,skill_version=VERSION,skill_config=asdict(data["config"]),
+                  prepared_root=data["root"],splits=data["splits"],invalid_raw_records=data["invalid"],
+                  item_identity="canonical pre+cur six fields + raw adjacency; training-only embedding map",
+                  unknown_q_policy="conservative masked Q positive only; All uses literal 9 ones",
+                  calibration="nearest full chronological session boundary to requested fraction; seen support only; frozen item and MLP; user prior plus L2",
+                  cold_item="fixed mean trained logits per active skill and mean discrimination; no held-out difficulty fitting",
+                  training="exact weighted static BCE over compressed user-item pairs; no dropout",
+                  monitor="validation query overall AUC, fallback negative BCE if one class",
+                  train_items=len(data["seen"]),catalogue_items=len(data["keys"]),
+                  train_pairs=len(arrays[0]),train_events=int(arrays[-1].sum()),
+                  partitions={})
+    for split,uids in data["splits"].items():
+        rows=[]
+        for uid in uids:
+            s=data["students"][uid]
+            end=len(s["y"]) if split=="train" else s["support_end"]
+            rows.append(dict(user_id=uid,events=len(s["y"]),support_end=end,
+                             query_events=len(s["y"])-end if end is not None else 0,
+                             support_seen=int((s["id"][:end]>0).sum()) if end is not None else 0,
+                             status="eligible" if end is not None else "excluded_single_session"))
+        protocol["partitions"][split]=rows
+        print(split,len(uids),"students",sum(r["events"] for r in rows),"events",
+              sum(r["query_events"] for r in rows),"query events",flush=True)
+        if split!="train" and not sum(r["query_events"] for r in rows):
+            raise ValueError("No query events in "+split)
+    json_write(out/"protocol.json",protocol)
+    with gzip.open(out/"item_catalogue.jsonl.gz","wt",encoding="utf-8") as f:
+        for j,key in enumerate(data["keys"]):
+            f.write(json.dumps(dict(catalogue_id=j,item_id=int(data["train_id"][j]),key=key,
+                                    q=data["q"][j].tolist(),known=data["known"][j].tolist()))+"\n")
+    summaries=[]
+    for name in args.models:
+        dest=out/name
+        dest.mkdir()
+        summaries.append(train_model(name,data,arrays,args,dest,device))
+        csv_write(out/"summary.csv",summaries)
+    print("DONE:",out,flush=True)
+
+
+if __name__=="__main__":
+    main()
