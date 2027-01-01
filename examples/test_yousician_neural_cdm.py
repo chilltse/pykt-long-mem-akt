@@ -18,7 +18,7 @@ from pykt.benchmark.yousician_cdm_data import prepare
 from pykt.preprocess.yousician_preprocess_kc_fmkc_standard import _events_to_event_rows
 from pykt.models.neural_cdm import NeuralCDM
 from compare_part_history import stream_records
-from compare_neural_cdm import calibration
+from compare_neural_cdm import calibration, weighted_bce, device_preflight, check_epoch_bce
 
 
 def fixture(root):
@@ -53,6 +53,33 @@ def fixture(root):
 
 
 class Experiment(unittest.TestCase):
+    def test_numerical_stability(self):
+        device_preflight(torch.device("cpu"))
+        torch.manual_seed(3407)
+        # Test actual default hidden widths, not just the small toy model.
+        m=NeuralCDM(100,200)
+        u=torch.arange(100)
+        i=torch.arange(1,101)
+        q=torch.ones(100,9)
+        y=torch.full((100,),.8)
+        n=torch.full((100,),10.)
+        opt=torch.optim.Adam(m.parameters(),lr=.001)
+        losses=[]
+        for _ in range(25):
+            opt.zero_grad()
+            z=m(u,i,q)
+            loss=weighted_bce(z,y,n).sum()/n.sum()
+            self.assertTrue(torch.isfinite(loss).item())
+            loss.backward()
+            opt.step()
+            losses.append(float(loss.detach()))
+        self.assertLess(losses[0],.8)
+        self.assertLess(losses[-1],losses[0])
+        entropy=-(.8*np.log(.8)+.2*np.log(.2))
+        check_epoch_bce(losses[-1],entropy)
+        with self.assertRaises(FloatingPointError):
+            check_epoch_bce(1e-46,entropy)
+
     def test_pipeline(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
@@ -90,7 +117,7 @@ class Experiment(unittest.TestCase):
             cmd=[sys.executable,str(ROOT/"examples/compare_neural_cdm.py"),"--data_config",str(root/"config.json"),
                  "--raw_file",str(root/"raw.json"),"--output_dir",str(out),"--train_students","0",
                  "--valid_students","0","--test_students","0","--device","cpu","--num_epochs","2",
-                 "--calibration_steps","2","--batch_size","4","--hidden1","8","--hidden2","4"]
+                 "--calibration_steps","2","--batch_size","4"]
             subprocess.run(cmd,check=True,env=dict(os.environ,OMP_NUM_THREADS="1",MKL_NUM_THREADS="1"))
             a=np.load(out/"NeuralCDM-All/test_predictions.npz")
             b=np.load(out/"NeuralCDM-Q/test_predictions.npz")

@@ -76,3 +76,23 @@ position shift >=1 with four-fret window.
 
 Unknown sensitivity, item cold-start alternatives, monotonic geometry priors,
 and a multi-seed study are later experiments, not part of this paired baseline.
+
+## Numerical stability hotfix
+
+The wide positive-weight MLP uses centered neutral-state biases to avoid
+initial sigmoid saturation, with the same monotonic architecture and
+parameter counts. Weighted aggregate BCE is computed via explicit softplus;
+gradients are clipped to norm 5 in training and calibration. Explicit CPU
+to device conversion, first-real-batch NumPy cross-checks, finite-value
+checks, and an empirical entropy lower bound stop impossible training
+losses rather than reporting invalid AUC. Both arms use these same changes.
+
+Before scanning the real corpus, check the installed device:
+
+```bash
+bash scripts/yousician_benchmark/neural_cdm_experiment_b.sh --device cuda --preflight_only
+```
+
+If that fails, run the same command with `--device cpu`. A pass does not
+establish full GPU compatibility; the first real batch is checked as well.
+Use a fresh output directory and train both arms from scratch.

@@ -24,6 +24,12 @@ class NeuralCDM(nn.Module):
                 if isinstance(layer, nn.Linear):
                     nn.init.zeros_(layer.bias)
         with torch.no_grad():
+            # Positive weights have a large positive row sum at Xavier scale.
+            # Center the sigmoid inputs around zero at the neutral h=0.5
+            # state, preserving the original positive-weight architecture.
+            # Otherwise a wide second layer starts deep in saturation.
+            for layer in (self.net[2], self.net[4]):
+                layer.bias.copy_(-0.5 * layer.weight.abs().sum(dim=1))
             self.difficulty.weight[0].zero_()
             self.discrimination.weight[0].zero_()
 

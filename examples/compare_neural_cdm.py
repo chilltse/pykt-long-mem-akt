@@ -39,6 +39,8 @@ def csv_write(path, rows):
 
 
 def metric(y, p):
+    if not np.isfinite(p).all():
+        raise FloatingPointError("Non-finite prediction: do not score or substitute NaN")
     if not len(y):
         return dict(events=0, auc=None, acc=None, bce=None, error_pr_auc=None)
     two = len(np.unique(y)) == 2
@@ -57,7 +59,73 @@ def reset_seed(seed):
 
 
 def tensor(x, device, dtype):
-    return torch.as_tensor(x, dtype=dtype, device=device)
+    # Explicit CPU conversion before moving to accelerator, including dtype.
+    # Do not depend on direct NumPy -> CUDA as_tensor on legacy installations.
+    return torch.from_numpy(np.ascontiguousarray(x)).to(dtype=dtype).to(device)
+
+
+def require_finite(x, where):
+    finite = bool(torch.isfinite(x).all().item()) if torch.is_tensor(x) else bool(np.isfinite(x))
+    if not finite:
+        raise FloatingPointError("Non-finite tensor at " + where)
+
+
+def weighted_bce(logits, targets, weights):
+    # Exact Bernoulli NLL (including fractional aggregate targets).
+    # Explicit stable softplus rather than the fused legacy BCE kernel.
+    return weights * (targets * F.softplus(-logits) +
+                      (1-targets) * F.softplus(logits))
+
+
+def device_preflight(device):
+    """Known nonzero loss, analytic gradient, and dtype/transfer checks."""
+    x = np.array([-8., -1., 0., 1., 8.], dtype=np.float32)
+    y = np.array([1., .25, .5, .75, 0.], dtype=np.float32)
+    w = np.array([3., 4., 2., 4., 5.], dtype=np.float32)
+    z = tensor(x,device,torch.float32).requires_grad_(True)
+    t, n = tensor(y,device,torch.float32), tensor(w,device,torch.float32)
+    for got, expected in ((z,x),(t,y),(n,w)):
+        np.testing.assert_array_equal(got.detach().cpu().numpy(),expected)
+    raw = weighted_bce(z,t,n)
+    expected = w*(y*np.logaddexp(0.,-x)+(1-y)*np.logaddexp(0.,x))
+    np.testing.assert_allclose(raw.detach().cpu().numpy(),expected,rtol=2e-5,atol=2e-6)
+    raw.sum().backward()
+    np.testing.assert_allclose(z.grad.detach().cpu().numpy(),
+                               w*(1/(1+np.exp(-x))-y),rtol=2e-5,atol=2e-6)
+    print("Device preflight passed: weighted BCE and gradients", device, flush=True)
+
+
+def training_checks(arrays, tensors, expected_events):
+    u,i,y,n = arrays
+    if not len(y) or not np.isfinite(y).all() or not np.isfinite(n).all():
+        raise ValueError("Invalid aggregated training arrays")
+    if not ((0 <= y)&(y <= 1)).all() or not (n>0).all() or not (n==np.floor(n)).all():
+        raise ValueError("Invalid training response rates or counts")
+    total = float(np.sum(n,dtype=np.float64))
+    if total != expected_events:
+        raise ValueError("Aggregated event count mismatch")
+    for src,dst in zip(arrays,tensors):
+        if not np.array_equal(src,dst.detach().cpu().numpy()):
+            raise RuntimeError("CPU/device training array transfer mismatch")
+    rate = y.astype(np.float64)
+    weight = n.astype(np.float64)
+    middle=(rate>0)&(rate<1)
+    r=rate[middle]
+    floor=float(np.sum(weight[middle]*(-r*np.log(r)-(1-r)*np.log1p(-r)))/total)
+    prevalence=float(np.sum(weight*rate)/total)
+    if not 0 < prevalence < 1:
+        raise ValueError("Expected both correct and incorrect training responses")
+    print("Training audit: events=%d pairs=%d correct_rate=%.6f entropy_floor=%.6f count_range=[%g,%g]" %
+          (total,len(y),prevalence,floor,n.min(),n.max()),flush=True)
+    return total, floor
+
+
+def check_epoch_bce(value, floor):
+    # A static predictor gives one probability per aggregated user/item.
+    # Its BCE cannot fall below weighted empirical Bernoulli entropy.
+    if not np.isfinite(value) or value < floor - 1e-5 or value < 0:
+        raise FloatingPointError("Impossible training BCE=%g (entropy lower bound=%g). "
+                                 "Check PyTorch/CUDA and retry --device cpu." % (value,floor))
 
 
 def calibration(model, s, q_table, prior, args, device):
@@ -81,10 +149,15 @@ def calibration(model, s, q_table, prior, args, device):
         for lo in range(0, len(i), args.batch_size):
             sl = slice(lo,lo+args.batch_size)
             pred = model.logits(theta, i[sl], q[sl])
-            loss = (F.binary_cross_entropy_with_logits(pred, targets[sl], reduction="none")*weights[sl]).sum()/weights.sum()
+            require_finite(pred,"calibration logits")
+            loss = weighted_bce(pred, targets[sl], weights[sl]).sum()/weights.sum()
+            require_finite(loss,"calibration loss")
             loss.backward()
         (args.calibration_l2*(theta-prior).square().mean()).backward()
+        require_finite(theta.grad,"calibration gradient")
+        torch.nn.utils.clip_grad_norm_([theta], 5.)
         opt.step()
+        require_finite(theta,"calibrated ability")
     return theta.detach(), int(seen.sum())
 
 
@@ -110,7 +183,9 @@ def evaluate(model, data, split, model_q, q_table, args, device, details=False):
                     sl = slice(lo,lo+args.batch_size)
                     i = tensor(query_id[sl],device,torch.long)
                     q = tensor(model_q[cat[sl]],device,torch.float32)
-                    probs.append(model.logits(theta,i,q,cold=cold).sigmoid().cpu().numpy())
+                    pred = model.logits(theta,i,q,cold=cold)
+                    require_finite(pred,"query logits for %s/%s" % (split,uid))
+                    probs.append(pred.sigmoid().cpu().numpy())
             prob = np.concatenate(probs)
             n = len(y)
             for k,val in (("y",y),("p",prob),("seen",query_id>0),("cat",cat),
@@ -146,6 +221,8 @@ def train_model(name, data, arrays, args, out, device):
                       hidden=(args.hidden1,args.hidden2)).to(device)
     optimizer = torch.optim.Adam(model.parameters(),lr=args.learning_rate)
     u,i,y,n = [tensor(a,device,d) for a,d in zip(arrays,(torch.long,torch.long,torch.float32,torch.float32))]
+    expected_events = sum(len(data["students"][uid]["y"]) for uid in data["splits"]["train"])
+    total_events, entropy_floor = training_checks(arrays,(u,i,y,n),expected_events)
     rng = np.random.RandomState(args.seed)
     wmean = float(arrays[-1].mean())
     start = time.time()
@@ -158,16 +235,36 @@ def train_model(name, data, arrays, args, out, device):
             ix = tensor(perm[lo:lo+args.batch_size],device,torch.long)
             optimizer.zero_grad()
             logits = model(u[ix],i[ix],q_table[i[ix]])
-            weighted = F.binary_cross_entropy_with_logits(logits,y[ix],reduction="none")*n[ix]
+            require_finite(logits,"training logits")
+            weighted = weighted_bce(logits,y[ix],n[ix])
+            require_finite(weighted,"training weighted BCE")
+            if epoch == 1 and lo == 0:
+                # Compare real-batch loss on accelerator with independent NumPy reference.
+                idx=perm[lo:lo+args.batch_size]
+                for got,expected in zip((u[ix],i[ix],y[ix],n[ix]),(a[idx] for a in arrays)):
+                    np.testing.assert_array_equal(got.detach().cpu().numpy(),expected)
+                z=logits.detach().cpu().numpy().astype(np.float64)
+                t=arrays[2][idx].astype(np.float64)
+                w=arrays[3][idx].astype(np.float64)
+                ref=w*(t*np.logaddexp(0.,-z)+(1-t)*np.logaddexp(0.,z))
+                np.testing.assert_allclose(weighted.detach().cpu().numpy(),ref,rtol=1e-4,atol=1e-5)
+                print(name,"first batch logits range",float(z.min()),float(z.max()),
+                      "weighted BCE",float(ref.sum()/w.sum()),flush=True)
             # Uniform aggregate-pair sampling; scale by global mean count to
             # keep an unbiased gradient for per-interaction objective.
             (weighted.mean()/wmean).backward()
+            norm=torch.nn.utils.clip_grad_norm_(model.parameters(),5.)
+            require_finite(norm,"training gradient norm")
             optimizer.step()
             total_loss += float(weighted.detach().sum().cpu())
+        for label,param in model.named_parameters():
+            require_finite(param,"trained parameter "+label)
+        train_bce=total_loss/total_events
+        check_epoch_bce(train_bce,entropy_floor)
         scores,_,_ = evaluate(model,data,"valid",model_q,q_table,args,device)
         v = scores["overall"]
         monitor = v["auc"] if v["auc"] is not None else -v["bce"]
-        history.append(dict(epoch=epoch,train_bce=total_loss/float(arrays[-1].sum()),
+        history.append(dict(epoch=epoch,train_bce=train_bce,entropy_floor=entropy_floor,
                             valid_auc=v["auc"],valid_acc=v["acc"],valid_bce=v["bce"]))
         print(name,history[-1],flush=True)
         if monitor > best + args.min_delta:
@@ -245,6 +342,7 @@ def main():
     p.add_argument("--shift_hand_span",type=int,default=3)
     p.add_argument("--chord_db",type=Path)
     p.add_argument("--device",choices=("auto","cuda","cpu"),default="auto")
+    p.add_argument("--preflight_only",action="store_true",help="Run device numerical checks without data loading")
     p.add_argument("--log_every",type=int,default=10000)
     p.add_argument("--models",nargs="+",choices=MODELS,default=list(MODELS))
     args=p.parse_args()
@@ -256,6 +354,12 @@ def main():
     device=torch.device(("cuda" if torch.cuda.is_available() else "cpu") if args.device=="auto" else args.device)
     if device.type=="cuda" and not torch.cuda.is_available():
         p.error("CUDA unavailable")
+    print("PyTorch",torch.__version__,"CUDA build",torch.version.cuda,"device",device,flush=True)
+    if device.type=="cuda":
+        print("GPU:",torch.cuda.get_device_name(0),"capability:",torch.cuda.get_device_capability(0),flush=True)
+    device_preflight(device)
+    if args.preflight_only:
+        return
     if args.output_dir is None:
         stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         args.output_dir=ROOT/"examples/results"/("neural_cdm_b_train%d_fold%d_seed%d_%s"%(args.train_students,args.fold,args.seed,stamp))
@@ -274,7 +378,7 @@ def main():
                   unknown_q_policy="conservative masked Q positive only; All uses literal 9 ones",
                   calibration="nearest full chronological session boundary to requested fraction; seen support only; frozen item and MLP; user prior plus L2",
                   cold_item="fixed mean trained logits per active skill and mean discrimination; no held-out difficulty fitting",
-                  training="exact weighted static BCE over compressed user-item pairs; no dropout",
+                  training="exact weighted static BCE over compressed user-item pairs; explicit softplus; centered positive initialization; grad clipping 5; no dropout",
                   monitor="validation query overall AUC, fallback negative BCE if one class",
                   train_items=len(data["seen"]),catalogue_items=len(data["keys"]),
                   train_pairs=len(arrays[0]),train_events=int(arrays[-1].sum()),
