@@ -4,6 +4,7 @@ Use only known score-neighbour attributes, never their future responses. The
 base typed question/skill graph is the existing TypedRGCN; the extra message
 relations connect actual score neighbours to the current question.
 """
+import math
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -14,7 +15,7 @@ from .akt_encoder_baselines import TypedRGCN
 
 class AKTContextTransitionRGCN(AKTFMKC):
     def __init__(self, *, field_sizes, n_pid, graph, directions, rgcn_hidden=32,
-                 boundary_ids, use_question_id=True, **kwargs):
+                 boundary_ids, use_question_id=True, transition_rank=0, **kwargs):
         if directions not in ((), ("pre",), ("next",), ("pre", "next")):
             raise ValueError("Invalid transition directions")
         current_start = 3 if "pre" in directions else 0
@@ -35,7 +36,25 @@ class AKTContextTransitionRGCN(AKTFMKC):
         self.base_encoder = TypedRGCN(base_sizes, self.response_embedding.embedding_dim,
                                       rgcn_hidden, graph, use_question_id=use_question_id)
         d = self.response_embedding.embedding_dim
-        self.transition = nn.ModuleDict({key: nn.Linear(d, d, bias=False) for key in directions})
+        if not isinstance(transition_rank, int) or not 0 <= transition_rank <= d:
+            raise ValueError("transition_rank must be an integer in [0, d_model]")
+        if transition_rank and not directions:
+            raise ValueError("Low-rank transitions require at least one direction")
+        self.transition_rank = transition_rank
+        # No intermediate activation or bias: exactly a rank <= k linear map.
+        # Keep independent factors per direction and preserve the dense path.
+        self.transition = nn.ModuleDict({
+            key: (nn.Sequential(nn.Linear(d, transition_rank, bias=False),
+                                nn.Linear(transition_rank, d, bias=False))
+                  if transition_rank else nn.Linear(d, d, bias=False))
+            for key in directions
+        })
+        if transition_rank:
+            # Match the original dense layer's expected initial weight variance:
+            # Var(UV) = k * (1/k) * (1/(3*d)) = 1/(3*d).
+            bound = math.sqrt(3.0 / transition_rank)
+            for relation in self.transition.values():
+                nn.init.uniform_(relation[1].weight, -bound, bound)
         if self.drift == "none":
             self.field_embeddings.requires_grad_(False)
         self.register_buffer("boundary_ids", torch.tensor(boundary_ids, dtype=torch.long))
