@@ -18,7 +18,9 @@ from pykt.benchmark.yousician_cdm_data import prepare
 from pykt.preprocess.yousician_preprocess_kc_fmkc_standard import _events_to_event_rows
 from pykt.models.neural_cdm import NeuralCDM
 from compare_part_history import stream_records
-from compare_neural_cdm import calibration, weighted_bce, device_preflight, check_epoch_bce
+from compare_neural_cdm import calibration, weighted_bce, device_preflight, check_epoch_bce, metric, make_optimizer
+from sklearn.metrics import roc_auc_score
+from scipy.stats import spearmanr
 
 
 def fixture(root):
@@ -80,6 +82,119 @@ class Experiment(unittest.TestCase):
         with self.assertRaises(FloatingPointError):
             check_epoch_bce(1e-46,entropy)
 
+    def test_crossed_skill_recovery(self):
+        # Unequal ability profiles and item difficulties on the SAME crossed
+        # student/item design; one-hot Q anchors each skill. Soft rates are
+        # exact synthetic Bernoulli means, not sampled/noisy labels.
+        skills, users, per_skill = 9, 12, 3
+        num_items = skills * per_skill
+        rng = np.random.RandomState(42)
+        ability = np.stack([rng.permutation(np.linspace(.08,.92,users))
+                            for _ in range(skills)],axis=1)
+        difficulty = np.tile([.2,.5,.8],skills)
+        skill_id = np.repeat(np.arange(skills),per_skill)
+        q_np = np.eye(skills,dtype=np.float32)[skill_id]
+        true_z = .9 + 8*(ability[:,skill_id] - difficulty[None,:])
+        target = 1/(1+np.exp(-true_z))
+        u = torch.arange(users).repeat_interleave(num_items)
+        item = torch.arange(1,num_items+1).repeat(users)
+        q = torch.tensor(q_np).repeat(users,1)
+        y = torch.tensor(target.reshape(-1),dtype=torch.float32)
+        ones = torch.ones_like(y)
+        q_table = torch.cat((torch.zeros(1,skills),torch.tensor(q_np)),dim=0)
+        base = float(target.mean())
+        base_bce = float(-base*np.log(base)-(1-base)*np.log1p(-base))
+
+        for seed in (3407,42):
+            with self.subTest(seed=seed):
+                torch.manual_seed(seed)
+                m = NeuralCDM(users,num_items)  # production widths
+                m.set_base_rate(base)
+                opt = make_optimizer(m,.001,.01)  # production defaults
+                for _ in range(160):
+                    opt.zero_grad()
+                    loss = weighted_bce(m(u,item,q),y,ones).mean()
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(m.parameters(),5.)
+                    opt.step()
+                with torch.no_grad():
+                    z=m(u,item,q)
+                    pred=z.sigmoid().numpy()
+                    bce=float(weighted_bce(z,y,ones).mean())
+                    learned_a=m.student.weight.sigmoid().numpy()
+                    learned_d=m.difficulty.weight[1:].sigmoid().numpy()
+                auc=roc_auc_score(target.reshape(-1)>.5,pred)
+                a_corr=[spearmanr(ability[:,j],learned_a[:,j]).correlation for j in range(skills)]
+                d_corr=[spearmanr(difficulty[j*per_skill:(j+1)*per_skill],
+                         learned_d[j*per_skill:(j+1)*per_skill,j]).correlation for j in range(skills)]
+                print("synthetic seed=%d BCE=%.4f baseline=%.4f AUC=%.4f std=%.4f ability_rho_min=%.3f difficulty_rho_min=%.3f" %
+                      (seed,bce,base_bce,auc,pred.std(),min(a_corr),min(d_corr)),flush=True)
+                self.assertLess(bce,base_bce-.08)
+                self.assertGreater(auc,.93)
+                self.assertGreater(pred.std(),.15)
+                self.assertTrue((pred<.5).any() and (pred>.5).any())
+                self.assertGreater(min(a_corr),.80)
+                self.assertGreater(min(d_corr),.80)
+
+                # Monotonicity and exact masking must survive training,
+                # including multi-skill and all-inactive items.
+                theta_probe = torch.zeros(3,skills,requires_grad=True)
+                probe_q = torch.zeros_like(theta_probe)
+                probe_q[0,0],probe_q[1,1],probe_q[1,2] = 1.,1.,1.
+                probe_i = torch.tensor([1,2,3])
+                m.zero_grad()
+                m.logits(theta_probe,probe_i,probe_q).sum().backward()
+                dg=m.difficulty.weight.grad[probe_i]
+                active=probe_q.bool()
+                self.assertTrue((theta_probe.grad[active]>0).all())
+                self.assertTrue((dg[active]<0).all())
+                self.assertTrue((theta_probe.grad[~active]==0).all())
+                self.assertTrue((dg[~active]==0).all())
+                legacy = m.state_dict()
+                del legacy["architecture_version"]
+                with self.assertRaises(RuntimeError):
+                    m.load_state_dict(legacy)
+
+                # Held-out user: calibrate only on two seen items per skill.
+                # Third item is query-only for this user, but known in training.
+                held_theta=np.array([.1,.9,.15,.85,.2,.8,.25,.75,.5])
+                held_rate=1/(1+np.exp(-(.9+8*(held_theta[skill_id]-difficulty))))
+                support_ids=[]; support_y=[]
+                for j in range(skills):
+                    for k in (0,1):
+                        idx=j*per_skill+k
+                        n=100; correct=int(round(n*held_rate[idx]))
+                        support_ids.extend([idx+1]*n)
+                        support_y.extend([1]*correct+[0]*(n-correct))
+                s=dict(id=np.array(support_ids),y=np.array(support_y),support_end=len(support_y))
+                for param in m.parameters(): param.requires_grad_(False)
+                prior,cold=m.priors(q_table)
+                args=SimpleNamespace(calibration_lr=.05,calibration_steps=60,
+                                     calibration_l2=.001,batch_size=2048)
+                theta,n=calibration(m,s,q_table,prior,args,torch.device("cpu"))
+                idx=torch.arange(3,num_items+1,3)
+                target_q=torch.tensor(held_rate[2::3],dtype=torch.float32)
+                with torch.no_grad():
+                    pre=m.logits(prior,idx,q_table[idx])
+                    post=m.logits(theta,idx,q_table[idx])
+                    before=float(weighted_bce(pre,target_q,torch.ones_like(target_q)).mean())
+                    after=float(weighted_bce(post,target_q,torch.ones_like(target_q)).mean())
+                print("held-out synthetic seed=%d prior_BCE=%.4f calibrated_BCE=%.4f" %
+                      (seed,before,after),flush=True)
+                self.assertEqual(n,len(support_y))
+                self.assertLess(after,before-.04)
+                self.assertGreater(spearmanr(held_theta,theta.sigmoid().numpy()).correlation,.80)
+
+    def test_degenerate_metrics(self):
+        y=np.array([0,1,1,1])
+        p=np.array([.75,.75,.75,.75])
+        v=metric(y,p,.75)
+        self.assertEqual(v["predicted_positive_rate"],1.)
+        self.assertEqual(v["true_positive_rate"],.75)
+        self.assertEqual(v["prediction_std"],0.)
+        self.assertAlmostEqual(v["auc"],.5)
+        self.assertAlmostEqual(v["bce_gain"],0.)
+
     def test_pipeline(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
@@ -126,6 +241,12 @@ class Experiment(unittest.TestCase):
             self.assertEqual(len(a["y"]),8)
             self.assertTrue((~a["seen"]).any())
             self.assertTrue((out/"summary.csv").is_file())
+            metrics=json.loads((out/"NeuralCDM-Q/metrics.json").read_text())
+            self.assertIn("prediction_std",metrics["test"]["overall"])
+            self.assertIn("train_prior_bce",metrics["test"]["overall"])
+            self.assertTrue((out/"NeuralCDM-Q/skill_identification_audit.csv").is_file())
+            protocol=json.loads((out/"protocol.json").read_text())
+            self.assertEqual(protocol["architecture"],NeuralCDM.VERSION)
 
 
 if __name__=="__main__":

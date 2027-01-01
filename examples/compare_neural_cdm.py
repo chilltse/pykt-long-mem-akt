@@ -38,16 +38,25 @@ def csv_write(path, rows):
         w.writerows(rows)
 
 
-def metric(y, p):
-    if not np.isfinite(p).all():
-        raise FloatingPointError("Non-finite prediction: do not score or substitute NaN")
+def metric(y, p, baseline_rate=None):
+    if not np.isfinite(p).all() or not ((p >= 0) & (p <= 1)).all():
+        raise FloatingPointError("Non-finite or out-of-range probability: do not score")
     if not len(y):
-        return dict(events=0, auc=None, acc=None, bce=None, error_pr_auc=None)
+        return dict(events=0, auc=None, acc=None, bce=None, error_pr_auc=None,
+                    true_positive_rate=None, predicted_positive_rate=None, prediction_std=None,
+                    prediction_min=None, prediction_max=None, train_prior_bce=None, bce_gain=None)
     two = len(np.unique(y)) == 2
+    bce = float(log_loss(y,np.clip(p.astype(np.float64),1e-7,1-1e-7),labels=[0,1]))
+    true_rate = float(np.mean(y,dtype=np.float64))
+    base = None if baseline_rate is None else float(-true_rate*np.log(baseline_rate)
+                                        -(1-true_rate)*np.log1p(-baseline_rate))
     return dict(events=int(len(y)), auc=float(roc_auc_score(y,p)) if two else None,
                 acc=float(np.mean((p >= .5) == y)),
-                bce=float(log_loss(y,np.clip(p.astype(np.float64),1e-7,1-1e-7),labels=[0,1])),
-                error_pr_auc=float(average_precision_score(1-y,1-p)) if two else None)
+                bce=bce, error_pr_auc=float(average_precision_score(1-y,1-p)) if two else None,
+                true_positive_rate=true_rate, predicted_positive_rate=float(np.mean(p>=.5)),
+                prediction_std=float(np.std(p.astype(np.float64))),
+                prediction_min=float(p.min()), prediction_max=float(p.max()),
+                train_prior_bce=base, bce_gain=None if base is None else base-bce)
 
 
 def reset_seed(seed):
@@ -92,7 +101,26 @@ def device_preflight(device):
     raw.sum().backward()
     np.testing.assert_allclose(z.grad.detach().cpu().numpy(),
                                w*(1/(1+np.exp(-x))-y),rtol=2e-5,atol=2e-6)
-    print("Device preflight passed: weighted BCE and gradients", device, flush=True)
+    # Probe actual monotone model, not just BCE kernels: mixed Q masks,
+    # strict active slope and zero inactive ability/difficulty derivatives.
+    m = NeuralCDM(3, 3).to(device)
+    theta = torch.zeros((3,9), device=device, requires_grad=True)
+    items = tensor(np.array([1,2,3]),device,torch.long)
+    q = torch.zeros_like(theta)
+    q[0,0], q[1,1], q[1,2] = 1., 1., 1. # singleton, multi-skill, and zero Q
+    z = m.logits(theta,items,q)
+    require_finite(z,"model preflight logits")
+    z.sum().backward()
+    active = q.bool()
+    require_finite(theta.grad,"model preflight ability gradient")
+    dg = m.difficulty.weight.grad[items]
+    require_finite(dg,"model preflight difficulty gradient")
+    if not (bool((theta.grad[active] > .01).all().item()) and
+            bool((dg[active] < -.01).all().item()) and
+            bool((theta.grad[~active] == 0).all().item()) and
+            bool((dg[~active] == 0).all().item())):
+        raise RuntimeError("Monotone model gradient or Q-mask preflight failed")
+    print("Device preflight passed: weighted BCE, gradients and strict Q-mask slopes", device, flush=True)
 
 
 def training_checks(arrays, tensors, expected_events):
@@ -144,13 +172,14 @@ def calibration(model, s, q_table, prior, args, device):
     opt = torch.optim.Adam([theta], lr=args.calibration_lr)
     # Shared model frozen by evaluate(). Aggregate identical seen items to
     # preserve the exact response BCE, no gradients or labels from query.
+    total_weight = weights.sum()
     for _ in range(args.calibration_steps):
         opt.zero_grad()
         for lo in range(0, len(i), args.batch_size):
             sl = slice(lo,lo+args.batch_size)
             pred = model.logits(theta, i[sl], q[sl])
             require_finite(pred,"calibration logits")
-            loss = weighted_bce(pred, targets[sl], weights[sl]).sum()/weights.sum()
+            loss = weighted_bce(pred, targets[sl], weights[sl]).sum()/total_weight
             require_finite(loss,"calibration loss")
             loss.backward()
         (args.calibration_l2*(theta-prior).square().mean()).backward()
@@ -161,7 +190,7 @@ def calibration(model, s, q_table, prior, args, device):
     return theta.detach(), int(seen.sum())
 
 
-def evaluate(model, data, split, model_q, q_table, args, device, details=False):
+def evaluate(model, data, split, model_q, q_table, args, device, details=False, baseline_rate=None):
     model.eval()
     original = [p.requires_grad for p in model.parameters()]
     for p in model.parameters():
@@ -205,11 +234,19 @@ def evaluate(model, data, split, model_q, q_table, args, device, details=False):
         raise ValueError("No evaluable students with >=2 chronological session groups for "+split)
     result = {k:np.concatenate(v) for k,v in parts.items()}
     y,p,seen = result["y"],result["p"],result["seen"]
-    scores = dict(overall=metric(y,p),seen=metric(y[seen],p[seen]),unseen=metric(y[~seen],p[~seen]))
+    scores = dict(overall=metric(y,p,baseline_rate),seen=metric(y[seen],p[seen],baseline_rate),unseen=metric(y[~seen],p[~seen],baseline_rate))
     if details:
-        scores["skill"] = {name:metric(y[mask],p[mask]) for j,name in enumerate(SKILLS)
+        scores["skill"] = {name:metric(y[mask],p[mask],baseline_rate) for j,name in enumerate(SKILLS)
                            for mask in [data["q"][result["cat"],j].astype(bool)]}
     return scores,profiles,result
+
+
+def make_optimizer(model, learning_rate, embedding_lr):
+    return torch.optim.Adam([
+        {"params": model.net.parameters(), "lr": learning_rate},
+        {"params": list(model.student.parameters()) + list(model.difficulty.parameters()) +
+                   list(model.discrimination.parameters()), "lr": embedding_lr}
+    ])
 
 
 def train_model(name, data, arrays, args, out, device):
@@ -219,10 +256,15 @@ def train_model(name, data, arrays, args, out, device):
     q_table = tensor(q_train,device,torch.float32)
     model = NeuralCDM(len(data["splits"]["train"]),len(data["seen"]),len(SKILLS),
                       hidden=(args.hidden1,args.hidden2)).to(device)
-    optimizer = torch.optim.Adam(model.parameters(),lr=args.learning_rate)
     u,i,y,n = [tensor(a,device,d) for a,d in zip(arrays,(torch.long,torch.long,torch.float32,torch.float32))]
     expected_events = sum(len(data["students"][uid]["y"]) for uid in data["splits"]["train"])
     total_events, entropy_floor = training_checks(arrays,(u,i,y,n),expected_events)
+    baseline_rate = float(np.average(arrays[2].astype(np.float64), weights=arrays[3].astype(np.float64)))
+    model.set_base_rate(baseline_rate)
+    zero_q = q_train[arrays[1]].sum(axis=1)==0
+    print(name,"training events with all-zero Q:",
+          int(np.sum(arrays[3][zero_q],dtype=np.float64)),flush=True)
+    optimizer = make_optimizer(model,args.learning_rate,args.embedding_lr)
     rng = np.random.RandomState(args.seed)
     wmean = float(arrays[-1].mean())
     start = time.time()
@@ -261,11 +303,14 @@ def train_model(name, data, arrays, args, out, device):
             require_finite(param,"trained parameter "+label)
         train_bce=total_loss/total_events
         check_epoch_bce(train_bce,entropy_floor)
-        scores,_,_ = evaluate(model,data,"valid",model_q,q_table,args,device)
+        scores,_,_ = evaluate(model,data,"valid",model_q,q_table,args,device,baseline_rate=baseline_rate)
         v = scores["overall"]
         monitor = v["auc"] if v["auc"] is not None else -v["bce"]
         history.append(dict(epoch=epoch,train_bce=train_bce,entropy_floor=entropy_floor,
-                            valid_auc=v["auc"],valid_acc=v["acc"],valid_bce=v["bce"]))
+                            valid_auc=v["auc"],valid_acc=v["acc"],valid_bce=v["bce"],
+                            valid_true_positive_rate=v["true_positive_rate"],
+                            valid_predicted_positive_rate=v["predicted_positive_rate"],
+                            valid_prediction_std=v["prediction_std"],valid_bce_gain=v["bce_gain"]))
         print(name,history[-1],flush=True)
         if monitor > best + args.min_delta:
             best,best_epoch = monitor,epoch
@@ -287,8 +332,13 @@ def train_model(name, data, arrays, args, out, device):
         row.update({"support_"+k:int(v) for k,v in zip(SKILLS,data["q"][s["item"]].sum(axis=0))})
         student_rows.append(row)
     for split in ("valid","test"):
-        scores, profiles, predictions = evaluate(model,data,split,model_q,q_table,args,device,details=True)
+        scores, profiles, predictions = evaluate(model,data,split,model_q,q_table,args,device,details=True,baseline_rate=baseline_rate)
         results[split] = scores
+        v = scores["overall"]
+        if v["true_positive_rate"] not in (0., 1.) and v["predicted_positive_rate"] in (0., 1.):
+            print("WARNING:",name,split,"all predictions on one side of 0.5; inspect AUC, probability spread and BCE gain",flush=True)
+        if v["bce_gain"] <= 0.:
+            print("WARNING:",name,split,"BCE does not beat the TRAIN-only constant probability baseline",flush=True)
         student_rows.extend(profiles)
         for skill,s in scores["skill"].items():
             skill_rows.append(dict(split=split,skill=skill,**s))
@@ -296,6 +346,24 @@ def train_model(name, data, arrays, args, out, device):
         np.savez_compressed(str(out/(split+"_predictions.npz")),**predictions)
         print(name,split,scores["overall"],"seen",scores["seen"],"unseen",scores["unseen"],flush=True)
     csv_write(out/"student_profiles.csv",student_rows)
+    # Spread alone is not identification: only count parameters with actual
+    # training exposure to the corresponding mask coordinate.
+    train_u, train_i, _, train_n = arrays
+    skill_audit = []
+    train_d = model.difficulty.weight.detach().sigmoid().cpu().numpy()
+    for j, skill in enumerate(SKILLS):
+        active = q_train[train_i,j].astype(bool)
+        users_supported = np.unique(train_u[active])
+        items_supported = np.unique(train_i[active])
+        skill_audit.append(dict(
+            skill=skill, semantic_q=(name=="NeuralCDM-Q"),
+            active_training_events=int(np.sum(train_n[active],dtype=np.float64)),
+            active_training_pairs=int(active.sum()),
+            supported_users=int(len(users_supported)),
+            supported_items=int(len(items_supported)),
+            ability_std=float(np.std(train_abilities[users_supported,j],dtype=np.float64)) if len(users_supported) else None,
+            difficulty_std=float(np.std(train_d[items_supported,j],dtype=np.float64)) if len(items_supported) else None))
+    csv_write(out/"skill_identification_audit.csv",skill_audit)
     csv_write(out/"skill_metrics.csv",skill_rows)
     d = model.difficulty.weight.detach().sigmoid().cpu().numpy()
     a = model.discrimination.weight.detach().sigmoid().cpu().numpy()
@@ -306,7 +374,8 @@ def train_model(name, data, arrays, args, out, device):
             writer.writerow([item,int(cat),float(a[item,0]),*[float(d[item,j]) if q_train[item,j] else "" for j in range(len(SKILLS))]])
     json_write(out/"metrics.json",results)
     row = dict(model=name,best_epoch=best_epoch,epochs_run=len(history),
-               trainable_parameters=sum(p.numel() for p in model.parameters()),seconds=time.time()-start)
+               trainable_parameters=sum(p.numel() for p in model.parameters()),seconds=time.time()-start,
+               train_correct_rate=baseline_rate,architecture=NeuralCDM.VERSION)
     for split,r in results.items():
         for group in ("overall","seen","unseen"):
             prefix=split if group=="overall" else split+"_"+group
@@ -326,15 +395,16 @@ def main():
     p.add_argument("--train_students",type=int,default=100,help="0 = full original train split")
     p.add_argument("--valid_students",type=int,default=5,help="0 = full original validation split")
     p.add_argument("--test_students",type=int,default=5,help="0 = full original test split")
-    p.add_argument("--num_epochs",type=int,default=40)
-    p.add_argument("--patience",type=int,default=5)
+    p.add_argument("--num_epochs",type=int,default=100)
+    p.add_argument("--patience",type=int,default=20)
     p.add_argument("--min_delta",type=float,default=.0001)
     p.add_argument("--batch_size",type=int,default=2048)
     p.add_argument("--learning_rate",type=float,default=.001)
+    p.add_argument("--embedding_lr",type=float,default=.01)
     p.add_argument("--hidden1",type=int,default=512)
     p.add_argument("--hidden2",type=int,default=256)
     p.add_argument("--support_fraction",type=float,default=.3)
-    p.add_argument("--calibration_steps",type=int,default=20)
+    p.add_argument("--calibration_steps",type=int,default=60)
     p.add_argument("--calibration_lr",type=float,default=.05)
     p.add_argument("--calibration_l2",type=float,default=.001)
     p.add_argument("--stretch_min",type=int,default=2)
@@ -349,7 +419,7 @@ def main():
     if (not 0 < args.support_fraction < 1 or min(args.batch_size,args.num_epochs,args.patience,
             args.hidden1,args.hidden2,args.calibration_steps,args.stretch_min,args.shift_min,args.shift_hand_span) < 1
             or min(args.train_students,args.valid_students,args.test_students,args.log_every,args.calibration_l2,args.min_delta)<0
-            or min(args.learning_rate,args.calibration_lr)<=0 or len(set(args.models))!=len(args.models)):
+            or min(args.learning_rate,args.embedding_lr,args.calibration_lr)<=0 or len(set(args.models))!=len(args.models)):
         p.error("Invalid experiment parameters")
     device=torch.device(("cuda" if torch.cuda.is_available() else "cpu") if args.device=="auto" else args.device)
     if device.type=="cuda" and not torch.cuda.is_available():
@@ -378,7 +448,8 @@ def main():
                   unknown_q_policy="conservative masked Q positive only; All uses literal 9 ones",
                   calibration="nearest full chronological session boundary to requested fraction; seen support only; frozen item and MLP; user prior plus L2",
                   cold_item="fixed mean trained logits per active skill and mean discrimination; no held-out difficulty fitting",
-                  training="exact weighted static BCE over compressed user-item pairs; explicit softplus; centered positive initialization; grad clipping 5; no dropout",
+                  architecture=NeuralCDM.VERSION,
+                  training="exact weighted static BCE; train prevalence intercept; bounded positive tanh MLP plus monotone direct mean margin; separate embedding learning rate; grad clipping 5; no dropout",
                   monitor="validation query overall AUC, fallback negative BCE if one class",
                   train_items=len(data["seen"]),catalogue_items=len(data["keys"]),
                   train_pairs=len(arrays[0]),train_events=int(arrays[-1].sum()),

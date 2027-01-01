@@ -18,8 +18,8 @@ The script defaults to auto device; specify cuda to fail rather than silently
 run CPU. GPU selection is the responsibility of the existing cluster allocation
 (e.g. avoid unsupported Blackwell nodes in the older PyTorch environment).
 
-The two models are same initialization, training pairs, response weighting,
-support/query events, architecture (9 -> 512 -> 256 -> 1 positive-weight MLP),
+The two V2 models use the same initialization, training pairs, response weighting,
+support/query events, architecture (bounded 9 -> 512 -> 256 -> 1 positive-weight tanh MLP plus a strict monotone direct margin),
 calibration procedure, learning rate and validation-only early stopping.
 Only Q differs: literal all nine ones vs the V3 real binary Q. The latter
 activates confirmed positive labels only; unknown is temporarily inactive (0)
@@ -48,7 +48,7 @@ position shift >=1 with four-fret window.
 - At every validation epoch and the best checkpoint, freeze every shared model
   parameter. Initialize held-out user logits from the training-student mean;
   fit only that student's nine logits on known-ID support events using Adam
-  (20 steps, lr=.05, L2=.001 to prior). Do not use any query response for
+  (60 steps, lr=.05, L2=.001 to prior). Do not use any query response for
   calibration. Cold support items are excluded; no seen support means prior.
 - For query item unseen in training, fixed mean training difficulty logits per
   active skill and mean discrimination logits are used, never learned from
@@ -77,9 +77,9 @@ position shift >=1 with four-fret window.
 Unknown sensitivity, item cold-start alternatives, monotonic geometry priors,
 and a multi-seed study are later experiments, not part of this paired baseline.
 
-## Numerical stability hotfix
+## V1 numerical stability hotfix (historical)
 
-The wide positive-weight MLP uses centered neutral-state biases to avoid
+V1 used centered neutral-state biases in the wide positive-weight MLP to avoid
 initial sigmoid saturation, with the same monotonic architecture and
 parameter counts. Weighted aggregate BCE is computed via explicit softplus;
 gradients are clipped to norm 5 in training and calibration. Explicit CPU
@@ -96,3 +96,62 @@ bash scripts/yousician_benchmark/neural_cdm_experiment_b.sh --device cuda --pref
 If that fails, run the same command with `--device cpu`. A pass does not
 establish full GPU compatibility; the first real batch is checked as well.
 Use a fresh output directory and train both arms from scratch.
+
+## V2: bounded monotone residual (anti-degeneration)
+
+This is an architectural variant of NeuralCDM, not an exact replication of
+the original paper, and not compatible with V1 checkpoints. Both All and Q use
+the same V2 architecture. A persistent version buffer prevents strict loading
+of V1 state dictionaries. The item vocabulary, Q labels, weighting, original
+fold, chronological support/query, cold-item policy, and validation-only model
+selection are unchanged.
+
+For each item define x = discrimination * Q * (sigmoid(ability)-sigmoid(difficulty)).
+The logit is 8 * sum(x) / max(1, sum(Q)) + MLP(x). Each MLP layer has strictly
+positive softplus weights normalized to row sum 2, with centered tanh hidden
+activations. These choices bound width-driven amplification; the direct path
+retains a nonzero derivative with respect to each active margin even when the
+MLP saturates. Inactive Q coordinates have exactly zero local derivative, and
+all-zero Q has an item/student-independent logit. Embeddings start at fixed
+small logit scale regardless of vocabulary size; discrimination starts at
+sigmoid(1). Output bias starts at the **training-only** prevalence logit.
+
+Defaults: max epochs 100, patience 20, Adam network LR .001, embedding LR .01,
+calibration 60 steps. Set flags explicitly for comparisons to V1. This version
+does not reweight BCE classes, change the .5 classification threshold, force
+negative predictions, or use holdout labels to initialize the intercept.
+
+Regression tests:
+- Numeric BCE, analytic gradient, device transfer, active ability/difficulty
+  slope and inactive-mask zero-gradient preflight (including multi-skill and
+  zero-Q rows).
+- Crossed synthetic student-item recovery, nine one-hot-anchored skills,
+  varying true student profiles and item difficulty, two seeds, production
+  widths and learning rates. Checks probability spread, fractional-target BCE
+  vs constant baseline, AUC of thresholded known synthetic rates, rank recovery,
+  monotonicity after training, and held-out support-only calibration on a distinct
+  query item per skill. Synthetic rank recovery is a controlled trainability
+  test, not proof of real-world identification or test-set performance.
+- Existing strict raw/prepared fixture, split alignment, query-label leakage,
+  cold-item and paired event-alignment integration tests.
+
+New metrics: true_positive_rate, predicted_positive_rate, prediction_std,
+prediction_min, prediction_max, train_prior_bce, bce_gain (train-only baseline
+BCE minus model BCE on the same evaluation events). One-sided .5 predictions
+and failure to beat the training-prevalence baseline produce warnings rather
+than forced class balancing. skill_identification_audit.csv includes per-mask
+training exposure counts and ability/difficulty standard deviations restricted
+to exposed users/items. Spread and exposure do not establish semantic validity;
+All's coordinates have no skill-specific semantic anchor. Rare/correlated
+skills and static ability/difficulty confounding remain limitations.
+
+Suggested first real run from root (CPU supported; no CUDA requirement):
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python examples/test_yousician_neural_cdm.py
+bash scripts/yousician_benchmark/neural_cdm_experiment_b.sh --device cpu --preflight_only
+bash scripts/yousician_benchmark/neural_cdm_experiment_b.sh --device cpu \
+  --train_students 30 --valid_students 5 --test_students 5 --seed 3407 \
+  --num_epochs 100 --patience 20 --embedding_lr .01 --calibration_steps 60
+```
+
+Run CUDA only after its preflight passes, on a supported cluster GPU.
