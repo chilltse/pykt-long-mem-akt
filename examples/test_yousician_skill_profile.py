@@ -47,15 +47,22 @@ class SkillTests(unittest.TestCase):
         p=self.t.profile(b,a)
         self.assertEqual((p.difficulty[5],p.difficulty[6]),(3,0))
         self.assertEqual(p.q[5:7],(1,0))
-        self.assertEqual(p.q[8],1)
-        self.assertEqual(self.t.profile(b,a,False).known[5:9],(0,0,0,0))
+        self.assertEqual(self.t.profile(b,a,False).known[5:8],(0,0,0))
         self.assertEqual(self.t.profile(b,self.event([0,0,0,0])).known[5],0)
 
     def test_context(self):
         p=self.t.from_context(["inf"]*3+["0^0^0^7","3","10"]+["inf"]*3)
         self.assertEqual(p.q[0],1)
-        self.assertEqual(p.known[5:9],(0,0,0,0))
-        self.assertEqual(p.q[9],1)
+        self.assertEqual(p.known[5:8],(0,0,0))
+        self.assertEqual(p.q[8],1)
+
+    def test_short_duration_exact(self):
+        self.assertEqual(len(SKILLS), 9)
+        self.assertNotIn("rapid_motor_proxy", SKILLS)
+        for d, q, known in ((9,0,1),(10,1,1),(11,0,1),(30,0,1),(None,0,0)):
+            p = self.t.profile(self.event([0,0,0,7], [3], d))
+            self.assertEqual((len(p.q),len(p.known),len(p.difficulty)),(9,9,9))
+            self.assertEqual((p.q[8],p.known[8]),(q,known))
 
     def test_raw_alignment_and_dedup(self):
         raw=dict(user_id="u",exercise_id="ex",exercise_part_index=0,is_played_in_full="t",
@@ -86,7 +93,7 @@ class SkillTests(unittest.TestCase):
                                      "duration":[10,10,10],"reject_reason":[0,2,0]}}}
         events=list(tag_record(raw,self.t))
         self.assertEqual([e.index for e in events],[0,2])
-        self.assertEqual(events[1].profile.known[5:9],(0,0,0,0))
+        self.assertEqual(events[1].profile.known[5:8],(0,0,0))
 
 
 if __name__=="__main__":

@@ -69,7 +69,7 @@ def pattern(profile):
 
 
 class Counts:
-    """Sparse count of ten-bit label and availability masks; no event arrays."""
+    """Sparse count of skill-bit label and availability masks; no event arrays."""
     def __init__(self):
         self.patterns = Counter()
         self.reasons = Counter()

@@ -1,4 +1,4 @@
-# Yousician Ukulele Skill Profile V1
+# Yousician Ukulele Skill Profile V2
 
 Designed against branch feature/akt_aktfm_experiment. No existing scripts,
 training data, checkpoints or baseline files are modified. Python 3.7+.
@@ -17,15 +17,16 @@ Optional --chord_db /path/to/chords-db/lib/ukulele.json (not bundled).
 The DB uses GCEA and relative baseFret; Yousician uses AECG. DB conflicting
 fingerings are unknown; geometric rule alone is a heuristic, not real fingering.
 
-Default ten dimensions in SKILLS order: single_note, chord, barre, finger_stretch,
+Default nine dimensions in SKILLS order: single_note, chord, barre, finger_stretch,
 high_position, position_shift, chord_transition, string_crossing,
-rapid_motor_proxy, short_duration. All thresholds are CLI flags.
+short_duration. All thresholds and the exact duration target are CLI flags.
 The q bit is only positive when known. known=0 is unknown/not applicable;
 don't train as a confirmed negative. Difficulty values are NOT a calibrated
 scale; they have different units. Position shift is an anchor proxy, shape
 effort normalizes by anchor and penalizes pressed-string changes. Crossing is
-known only for adjacent single-note events. Rapid proxy uses previous rounded
-duration (centiseconds), not onset gap; short duration is <=10cs by default.
+known only for adjacent single-note events. Short duration is exactly 10cs
+by default (not <=10cs). Its raw difficulty remains inverse duration in Hz,
+not a monotone score for the exact duration category. No rapid motor proxy.
 Transitions break across skipped raw events and at attempt boundaries.
 
 Catalogue positions are deduped within exact (exercise_id, part_index, full)

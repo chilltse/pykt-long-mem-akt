@@ -1,4 +1,4 @@
-"""Pure, deterministic ten-skill score profiler (Python >=3.7, no ML dependencies).
+"""Pure, deterministic nine-skill score profiler (Python >=3.7, no ML dependencies).
 
 String order is Yousician's 0..3 (A,E,C,G), not chord-chart G,C,E,A.
 q=0 with known=0 means UNKNOWN, not a negative label. No responses used.
@@ -10,8 +10,8 @@ from pathlib import Path
 
 SKILLS = ("single_note", "chord", "barre", "finger_stretch", "high_position",
           "position_shift", "chord_transition", "string_crossing",
-          "rapid_motor_proxy", "short_duration")
-VERSION = "ukulele_skill_v1"
+          "short_duration")
+VERSION = "ukulele_skill_v2"
 
 
 @dataclass(frozen=True)
@@ -22,7 +22,6 @@ class SkillConfig:
     chord_effort_min: float = 1.0
     finger_change_cost: float = 1.0
     string_cross_min: int = 1
-    rapid_min: float = 10.0  # fret-distance proxy / seconds, not calibrated
     short_duration_cs: int = 10
 
 
@@ -153,7 +152,7 @@ class SkillTagger:
         span = max(p.values()) - min(p.values()) if p else 0
         anchor = current.anchor
         status, source, width = barre_label(current, self.chord_db)
-        shift = shape = cross = rapid = None
+        shift = shape = cross = None
         if previous is not None and adjacent:
             old = previous.pressed
             old_anchor = previous.anchor
@@ -169,23 +168,18 @@ class SkillTagger:
                 shape = 0.0
             if n == 1 and len(previous.played) == 1:
                 cross = abs(current.played[0]-previous.played[0])
-            # Rapid proxy only with observable anchors and previous duration.
-            # Combine global shift + normalized shape change (not raw Manhattan).
-            if shift is not None and previous.duration_cs is not None:
-                rapid = (shift + shape) / (previous.duration_cs / 100.0)
         d = (float(n == 1), float(n), float(width) if width else 0.0,
-             float(span), anchor, shift, shape, cross, rapid,
+             float(span), anchor, shift, shape, cross,
              100.0/current.duration_cs if current.duration_cs is not None else None)
         q = (n == 1, n >= 2, status == "likely", span >= c.stretch_min,
              anchor is not None and anchor >= c.high_position_min,
              shift is not None and shift >= c.shift_min,
              shape is not None and shape >= c.chord_effort_min,
              cross is not None and cross >= c.string_cross_min,
-             rapid is not None and rapid >= c.rapid_min,
-             current.duration_cs is not None and current.duration_cs <= c.short_duration_cs)
+             current.duration_cs is not None and current.duration_cs == c.short_duration_cs)
         known = (True, True, status != "optional", True, anchor is not None,
                  shift is not None, shape is not None, cross is not None,
-                 rapid is not None, current.duration_cs is not None)
+                 current.duration_cs is not None)
         return Profile(tuple(map(int, q)), tuple(map(int, known)), d, status, source)
 
     def from_context(self, attrs):
