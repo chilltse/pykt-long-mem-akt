@@ -170,14 +170,15 @@ def prepare(config, fold, caps, seed, examples_dir, raw_file, stream_records,
             if patterns[idx] != masks:
                 raise ValueError("Nonconstant Q for item: " + key)
             ids[j], ys[j] = idx, y
-        buckets[uid].append((order, ids, ys, digest.digest()))
+        buckets[uid].append((order, ids, ys, digest.digest(),
+                             rec.get("song_id"), rec.get("exercise_id")))
         if log_every and i % log_every == 0:
             print("Raw records scanned:", i, "catalogue items:", len(keys), flush=True)
     students = {}
     for uid, events in prepared_students(config, root, selected):
         attempts = sorted(buckets.pop(uid), key=lambda r:r[0])
-        ids, ys, blocks, offset = [], [], [], 0
-        for order, item, y, expected in attempts:
+        ids, ys, blocks, attempt_meta, offset = [], [], [], [], 0
+        for order, item, y, expected, song, exercise in attempts:
             stop = offset+len(item)
             if stop > len(events):
                 raise ValueError("Raw/prepared length mismatch: " + uid)
@@ -186,6 +187,9 @@ def prepare(config, fold, caps, seed, examples_dir, raw_file, stream_records,
                 _event_digest_update(digest, attrs, qid, response)
             if digest.digest() != expected:
                 raise ValueError("Raw/prepared event mismatch for %s at %d" % (uid, offset))
+            attempt_meta.append(dict(start=offset, stop=stop, song_id=song,
+                                     exercise_id=exercise, day=order[0],
+                                     session=order[1], part=order[2]))
             offset = stop
             ids.append(item)
             ys.append(y)
@@ -194,7 +198,7 @@ def prepare(config, fold, caps, seed, examples_dir, raw_file, stream_records,
             raise ValueError("Raw/prepared final count mismatch for %s: %d vs %d" % (uid, offset, len(events)))
         students[uid] = dict(item=np.concatenate(ids), y=np.concatenate(ys),
                              support_end=support_boundary(blocks, support_fraction),
-                             attempts=len(blocks))
+                             attempts=len(blocks), attempt_meta=attempt_meta)
         print("Aligned", uid, offset, "events", flush=True)
     if buckets:
         raise ValueError("Missing prepared sequences")
